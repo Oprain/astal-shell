@@ -9,18 +9,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v16
+        uses: DeterminateSystems/nix-installer-action@v23
+        with:
+          determinate: false
 
       - name: Update flake.lock
-        uses: DeterminateSystems/update-flake-lock@v23
+        run: nix flake update
+
+      - name: Open or refresh the lockfile pull request
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
         with:
           token: ${{ secrets.UPDATE_TOKEN }}
-          pr-title: "chore: update flake.lock"
-          pr-body: |
+          add-paths: flake.lock
+          branch: update_flake_lock_action
+          delete-branch: true
+          commit-message: "flake.lock: Update"
+          author: "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
+          title: "chore: update flake.lock"
+          body: |
             Automated flake.lock update.
-          pr-labels: |
+          labels: |
             dependencies
             automated
