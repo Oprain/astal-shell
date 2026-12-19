@@ -7,11 +7,11 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read},
+    io::{self, BufReader, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError},
     thread,
     time::{Duration, Instant},
 };
@@ -253,6 +253,98 @@ pub fn parse_volume(text: &str) -> Option<Volume> {
     })
 }
 
+fn affects_volume(change: &Value) -> bool {
+    change["info"]["props"]["media.class"]
+        .as_str()
+        .is_some_and(|class| class.starts_with("Audio/Sink"))
+        || change["metadata"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                matches!(
+                    entry["key"].as_str(),
+                    Some("default.audio.sink" | "default.configured.audio.sink")
+                )
+            })
+        })
+}
+
+fn volume_events() -> io::Result<Receiver<()>> {
+    let mut command = Command::new("pw-dump");
+    command
+        .args(["--monitor", "--no-colors"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (notify, events) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let stream = serde_json::Deserializer::from_reader(stdout).into_iter::<Vec<Value>>();
+        for (index, batch) in stream.enumerate() {
+            let Ok(changes) = batch else { break };
+            if (index == 0 || changes.iter().any(affects_volume))
+                && let Err(TrySendError::Disconnected(())) = notify.try_send(())
+            {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+    Ok(events)
+}
+
+fn watch_volume(tx: Sender<Update>) {
+    let mut last = None;
+    let mut events = None;
+    let mut retry = Instant::now();
+    let fallback = Duration::from_millis(400);
+    let mut interval = fallback;
+    loop {
+        if events.is_none() && Instant::now() >= retry {
+            events = volume_events().ok();
+            retry = Instant::now() + Duration::from_secs(15);
+        }
+        if let Some(value) = output(
+            "wpctl",
+            &["get-volume", "@DEFAULT_AUDIO_SINK@"],
+            Duration::from_secs(1),
+        )
+        .ok()
+        .and_then(|text| parse_volume(&text))
+            && last.as_ref() != Some(&value)
+        {
+            last = Some(value.clone());
+            if tx.send(Update::Volume(value)).is_err() {
+                return;
+            }
+        }
+        let Some(receiver) = &events else {
+            thread::sleep(fallback);
+            continue;
+        };
+        match receiver.recv_timeout(interval) {
+            Ok(()) => {
+                interval = Duration::from_secs(15);
+                thread::sleep(Duration::from_millis(25));
+                let _ = receiver.try_recv();
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                events = None;
+                interval = fallback;
+            }
+        }
+    }
+}
+
 fn start_levels(tx: Sender<Update>) {
     let brightness_tx = tx.clone();
     thread::spawn(move || {
@@ -269,27 +361,7 @@ fn start_levels(tx: Sender<Update>) {
             thread::sleep(Duration::from_millis(100));
         }
     });
-    thread::spawn(move || {
-        let mut last_volume = None;
-        loop {
-            let started = Instant::now();
-            if let Some(value) = output(
-                "wpctl",
-                &["get-volume", "@DEFAULT_AUDIO_SINK@"],
-                Duration::from_secs(1),
-            )
-            .ok()
-            .and_then(|text| parse_volume(&text))
-                && last_volume.as_ref() != Some(&value)
-            {
-                last_volume = Some(value.clone());
-                if tx.send(Update::Volume(value)).is_err() {
-                    return;
-                }
-            }
-            thread::sleep(Duration::from_millis(100).saturating_sub(started.elapsed()));
-        }
-    });
+    thread::spawn(move || watch_volume(tx));
 }
 
 pub fn start() -> Receiver<Update> {
@@ -300,61 +372,57 @@ pub fn start() -> Receiver<Update> {
         let mut previous_cpu = cpu_totals(&read("/proc/stat"));
         let mut previous_net = net_counters(&read("/proc/net/dev"));
         let mut previous_time = Instant::now();
-        let mut last_metrics = Instant::now() - Duration::from_secs(2);
         loop {
-            if last_metrics.elapsed() >= Duration::from_secs(2) {
-                let cpu = cpu_totals(&read("/proc/stat"));
-                let cpu_load = if cpu.1 > previous_cpu.1 {
-                    cpu.0.saturating_sub(previous_cpu.0) as f64 / (cpu.1 - previous_cpu.1) as f64
-                } else {
-                    0.
-                };
-                previous_cpu = cpu;
-                let net = net_counters(&read("/proc/net/dev"));
-                let (download, upload) =
-                    network_rates(&net, &previous_net, previous_time.elapsed().as_secs_f64());
-                previous_time = Instant::now();
-                previous_net = net;
-                let gpu = if std::path::Path::new("/proc/driver/nvidia").exists() {
-                    output(
-                        "nvidia-smi",
-                        &[
-                            "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
-                            "--format=csv,noheader,nounits",
-                        ],
-                        Duration::from_secs(2),
-                    )
-                    .ok()
-                    .and_then(|text| {
-                        let values: Vec<f64> = text
-                            .lines()
-                            .next()?
-                            .split(',')
-                            .filter_map(|v| v.trim().parse().ok())
-                            .collect();
-                        (values.len() == 4 && values[2] > 0.)
-                            .then(|| (values[0] / 100., values[1] / values[2], values[3]))
-                    })
-                } else {
-                    None
-                };
-                if tx
-                    .send(Update::Metrics(Metrics {
-                        cpu: cpu_load.clamp(0., 1.),
-                        memory: memory_usage(&read("/proc/meminfo")),
-                        disk: disk_usage(),
-                        download,
-                        upload,
-                        gpu,
-                        battery: battery(),
-                    }))
-                    .is_err()
-                {
-                    return;
-                }
-                last_metrics = Instant::now();
+            let cpu = cpu_totals(&read("/proc/stat"));
+            let cpu_load = if cpu.1 > previous_cpu.1 {
+                cpu.0.saturating_sub(previous_cpu.0) as f64 / (cpu.1 - previous_cpu.1) as f64
+            } else {
+                0.
+            };
+            previous_cpu = cpu;
+            let net = net_counters(&read("/proc/net/dev"));
+            let (download, upload) =
+                network_rates(&net, &previous_net, previous_time.elapsed().as_secs_f64());
+            previous_time = Instant::now();
+            previous_net = net;
+            let gpu = if std::path::Path::new("/proc/driver/nvidia").exists() {
+                output(
+                    "nvidia-smi",
+                    &[
+                        "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    Duration::from_secs(2),
+                )
+                .ok()
+                .and_then(|text| {
+                    let values: Vec<f64> = text
+                        .lines()
+                        .next()?
+                        .split(',')
+                        .filter_map(|v| v.trim().parse().ok())
+                        .collect();
+                    (values.len() == 4 && values[2] > 0.)
+                        .then(|| (values[0] / 100., values[1] / values[2], values[3]))
+                })
+            } else {
+                None
+            };
+            if tx
+                .send(Update::Metrics(Metrics {
+                    cpu: cpu_load.clamp(0., 1.),
+                    memory: memory_usage(&read("/proc/meminfo")),
+                    disk: disk_usage(),
+                    download,
+                    upload,
+                    gpu,
+                    battery: battery(),
+                }))
+                .is_err()
+            {
+                return;
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_secs(2));
         }
     });
     rx
@@ -362,22 +430,33 @@ pub fn start() -> Receiver<Update> {
 
 pub fn start_weather(updates: Sender<Update>, settings: Receiver<WeatherSettings>) {
     thread::spawn(move || {
-        let mut config = WeatherSettings::default();
-        let mut last = Instant::now() - Duration::from_secs(300);
+        let Ok(mut config) = settings.recv() else {
+            return;
+        };
         loop {
             while let Ok(next) = settings.try_recv() {
                 config = next;
-                last = Instant::now() - Duration::from_secs(300);
             }
-            if config.enable && last.elapsed() >= Duration::from_secs(300) {
-                if let Some(display) = weather(&config)
-                    && updates.send(Update::Weather(display)).is_err()
-                {
-                    return;
-                }
-                last = Instant::now();
+            if !config.enable {
+                let Ok(next) = settings.recv() else { return };
+                config = next;
+                continue;
             }
-            thread::sleep(Duration::from_secs(1));
+            let display = weather(&config);
+            if let Ok(next) = settings.try_recv() {
+                config = next;
+                continue;
+            }
+            if let Some(display) = display
+                && updates.send(Update::Weather(display)).is_err()
+            {
+                return;
+            }
+            match settings.recv_timeout(Duration::from_secs(300)) {
+                Ok(next) => config = next,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
     });
 }
@@ -443,6 +522,21 @@ pub fn format_rate(bytes: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_monitor_ignores_client_churn() {
+        use serde_json::json;
+        assert!(affects_volume(
+            &json!({"info":{"props":{"media.class":"Audio/Sink"}}})
+        ));
+        assert!(affects_volume(
+            &json!({"metadata":[{"key":"default.audio.sink"}]})
+        ));
+        assert!(!affects_volume(
+            &json!({"info":{"props":{"application.name":"wpctl"}}})
+        ));
+        assert!(!affects_volume(&json!({"id": 47, "info":null})));
+    }
     #[test]
     fn cpu_excludes_guest_time_and_memory_uses_available() {
         assert_eq!(cpu_totals("cpu 10 20 30 100 5 2 3 4 999 999\n"), (69, 174));

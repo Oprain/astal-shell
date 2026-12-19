@@ -20,8 +20,72 @@ pub struct Placement {
     pub left_visible: bool,
 }
 
-// Match Niri's physical-pixel rounding of workspace_size, workspace_gap and
-// static_offset. Layer surfaces use logical coordinates and are not zoomed.
+#[derive(Clone, Copy, Debug)]
+pub struct Overview {
+    pub horizontal: i32,
+    pub card_width: i32,
+    side_space: f64,
+    gap: f64,
+    card_top: f64,
+}
+
+impl Overview {
+    pub fn new(output: OutputSize, zoom: f64) -> Self {
+        let scale = output.scale.max(0.01);
+        let zoom = if zoom.is_finite() {
+            zoom.clamp(0.0001, 0.75)
+        } else {
+            0.5
+        };
+        let rounded = |value: f64| (value * scale).round() / scale;
+        let offset = |length: f64| {
+            let card = (length * zoom * scale).ceil() / scale;
+            rounded((length - card) / 2.)
+        };
+        let side_space = offset(output.width);
+        let horizontal = side_space.ceil() as i32;
+        Self {
+            horizontal,
+            card_width: (output.width - 2. * f64::from(horizontal)).floor().max(0.) as i32,
+            side_space,
+            gap: rounded(output.height * 0.1 * zoom).max(1. / scale),
+            card_top: offset(output.height),
+        }
+    }
+
+    pub fn place(
+        self,
+        top_height: i32,
+        bottom_height: i32,
+        left_width: i32,
+        clearance: i32,
+    ) -> Placement {
+        let edge = f64::from(clearance.max(0));
+        let gap_start = self.card_top - self.gap;
+        let margin = |height: i32| {
+            let height = f64::from(height.max(0));
+            let start = (gap_start + (self.gap - height) / 2.).ceil().max(0.);
+            let fits = start >= edge
+                && start >= gap_start + edge
+                && start + height <= self.card_top - edge;
+            (start as i32, fits)
+        };
+        let (top, top_visible) = margin(top_height);
+        let (bottom, bottom_visible) = margin(bottom_height);
+        Placement {
+            horizontal: self.horizontal,
+            vertical: top,
+            bottom_vertical: bottom,
+            left: edge.ceil() as i32,
+            left_width,
+            card_width: self.card_width,
+            top_visible,
+            bottom_visible,
+            left_visible: f64::from(left_width) + 2. * edge + 1. <= self.side_space,
+        }
+    }
+}
+
 pub fn place(
     output: OutputSize,
     zoom: f64,
@@ -30,47 +94,28 @@ pub fn place(
     left_width: i32,
     clearance: i32,
 ) -> Placement {
-    let scale = output.scale.max(0.01);
-    let zoom = if zoom.is_finite() {
-        zoom.clamp(0.0001, 0.75)
-    } else {
-        0.5
-    };
-    let rounded = |v: f64| (v * scale).round() / scale;
-    let card_w = (output.width * zoom * scale).ceil() / scale;
-    let card_h = (output.height * zoom * scale).ceil() / scale;
-    let x = rounded((output.width - card_w) / 2.);
-    let y = rounded((output.height - card_h) / 2.);
-    let gap = (rounded(output.height * 0.1 * zoom)).max(1. / scale);
-    let gap_start = y - gap;
-    let gap_end = y;
-    let edge = f64::from(clearance.max(0));
-    // GTK layer margins are integer logical pixels. Round inward, leaving a
-    // further pixel of room for fractional-scale compositor rounding.
-    let margin = |height: i32| {
-        let height = f64::from(height.max(0));
-        let start = (gap_start + (gap - height) / 2.).ceil().max(0.);
-        let fits = start >= edge && start >= gap_start + edge && start + height <= gap_end - edge;
-        (start as i32, fits)
-    };
-    let (top, top_visible) = margin(top_height);
-    let (bottom, bottom_visible) = margin(bottom_height);
-    Placement {
-        horizontal: x.ceil() as i32,
-        vertical: top,
-        bottom_vertical: bottom,
-        left: edge.ceil() as i32,
-        left_width,
-        card_width: (output.width - 2. * x.ceil()).floor().max(0.) as i32,
-        top_visible,
-        bottom_visible,
-        left_visible: f64::from(left_width) + 2. * edge + 1. <= x,
-    }
+    Overview::new(output, zoom).place(top_height, bottom_height, left_width, clearance)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_uses_the_width_between_rounded_margins() {
+        let overview = Overview::new(
+            OutputSize {
+                width: 2256.,
+                height: 1504.,
+                scale: 1.25,
+            },
+            0.625,
+        );
+        let placement = overview.place(48, 52, 20, 3);
+        assert_eq!(overview.card_width, 1408);
+        assert_eq!(overview.card_width, placement.card_width);
+        assert_eq!(placement.card_width + 2 * placement.horizontal, 2256);
+    }
 
     #[test]
     fn bars_never_intersect_workspace_cards_at_mixed_scales() {

@@ -94,9 +94,9 @@ fn main() -> ExitCode {
 
 fn print_layout() -> Result<(), String> {
     let config = Config::load()?;
-    let response = ipc::request(&json!("Outputs")).map_err(|e| e.to_string())?;
+    let mut response = ipc::request(&json!("Outputs")).map_err(|e| e.to_string())?;
     let outputs: BTreeMap<String, Output> =
-        serde_json::from_value(response["Outputs"].clone()).map_err(|e| e.to_string())?;
+        serde_json::from_value(response["Outputs"].take()).map_err(|e| e.to_string())?;
     let placements: BTreeMap<_, _> = outputs
         .into_iter()
         .filter_map(|(name, output)| {

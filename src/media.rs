@@ -9,10 +9,10 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicI32, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -30,56 +30,155 @@ pub struct Player {
     pub can_next: bool,
 }
 
-pub fn start() -> (Receiver<Vec<Player>>, Arc<AtomicI32>) {
+pub struct Monitor {
+    size: Arc<AtomicI32>,
+    notify: SyncSender<()>,
+    _subscriptions: Vec<gio::SignalSubscription>,
+}
+
+impl Monitor {
+    pub fn set_size(&self, side: i32) {
+        if self.size.swap(side, Ordering::Relaxed) != side {
+            let _ = self.notify.try_send(());
+        }
+    }
+}
+
+fn subscribe(notify: &SyncSender<()>) -> Vec<gio::SignalSubscription> {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return Vec::new();
+    };
+    let names = notify.clone();
+    let owners = bus.subscribe_to_signal(
+        Some("org.freedesktop.DBus"),
+        Some("org.freedesktop.DBus"),
+        Some("NameOwnerChanged"),
+        Some("/org/freedesktop/DBus"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            if signal
+                .parameters
+                .child_value(0)
+                .str()
+                .is_some_and(|name| name.starts_with("org.mpris.MediaPlayer2."))
+            {
+                let _ = names.try_send(());
+            }
+        },
+    );
+    let changed = notify.clone();
+    let properties = bus.subscribe_to_signal(
+        None,
+        Some("org.freedesktop.DBus.Properties"),
+        Some("PropertiesChanged"),
+        Some(PATH),
+        Some(PLAYER),
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            if let Some((_, values, invalidated)) =
+                signal
+                    .parameters
+                    .get::<(String, HashMap<String, glib::Variant>, Vec<String>)>()
+                && values.keys().chain(&invalidated).any(|key| {
+                    matches!(
+                        key.as_str(),
+                        "Metadata"
+                            | "PlaybackStatus"
+                            | "CanControl"
+                            | "CanPause"
+                            | "CanPlay"
+                            | "CanGoNext"
+                    )
+                })
+            {
+                let _ = changed.try_send(());
+            }
+        },
+    );
+    vec![owners, properties]
+}
+
+fn read_players() -> Option<Vec<Player>> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let (names,) = bus
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            1000,
+            gio::Cancellable::NONE,
+        )
+        .ok()?
+        .get::<(Vec<String>,)>()?;
+    let mut players: Vec<_> = names
+        .into_iter()
+        .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
+        .filter_map(|name| read_player(&bus, name))
+        .collect();
+    players.sort_by(|a, b| b.playing.cmp(&a.playing).then(a.bus_name.cmp(&b.bus_name)));
+    Some(players)
+}
+
+pub fn start() -> (Receiver<Vec<Player>>, Monitor) {
     let (tx, rx) = mpsc::channel();
+    let (notify, events) = mpsc::sync_channel(1);
+    let subscriptions = subscribe(&notify);
+    let refresh = Duration::from_secs(if subscriptions.is_empty() { 2 } else { 15 });
     let size = Arc::new(AtomicI32::new(36));
-    let artwork_size = size.clone();
+    let monitor = Monitor {
+        size: size.clone(),
+        notify,
+        _subscriptions: subscriptions,
+    };
     thread::spawn(move || {
         let mut previous = Vec::new();
+        let mut players = Vec::new();
         let mut artwork = ArtworkCache::new();
+        let mut next_refresh = Instant::now();
         loop {
-            if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
-                let names = bus
-                    .call_sync(
-                        Some("org.freedesktop.DBus"),
-                        "/org/freedesktop/DBus",
-                        "org.freedesktop.DBus",
-                        "ListNames",
-                        None,
-                        None,
-                        gio::DBusCallFlags::NONE,
-                        1000,
-                        gio::Cancellable::NONE,
-                    )
-                    .ok()
-                    .and_then(|v| v.get::<(Vec<String>,)>())
-                    .map(|v| v.0)
-                    .unwrap_or_default();
-                let mut players = Vec::new();
-                artwork.begin_update();
-                for name in names
-                    .into_iter()
-                    .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
-                {
-                    if let Some(mut player) = read_player(&bus, name) {
-                        player.cover =
-                            artwork.resolve(&player.artwork, size.load(Ordering::Relaxed));
-                        players.push(player);
-                    }
-                }
-                artwork.end_update();
-                players.sort_by(|a, b| b.playing.cmp(&a.playing).then(a.bus_name.cmp(&b.bus_name)));
-                if players != previous {
-                    previous = players.clone();
-                    if tx.send(players).is_err() {
-                        return;
-                    }
+            if Instant::now() >= next_refresh {
+                if let Some(snapshot) = read_players() {
+                    players = snapshot;
+                    next_refresh = Instant::now() + refresh;
+                } else {
+                    next_refresh = Instant::now() + Duration::from_secs(2);
                 }
             }
-            thread::sleep(Duration::from_secs(1));
+            artwork.begin_update();
+            let side = size.load(Ordering::Relaxed);
+            for player in &mut players {
+                player.cover = artwork.resolve(&player.artwork, side);
+            }
+            artwork.end_update();
+            if players != previous {
+                previous.clone_from(&players);
+                if tx.send(players.clone()).is_err() {
+                    return;
+                }
+            }
+            let mut wait = next_refresh.saturating_duration_since(Instant::now());
+            if artwork.pending() {
+                wait = wait.min(Duration::from_millis(150));
+            } else if !players.is_empty() {
+                wait = wait.min(Duration::from_secs(1));
+            }
+            match events.recv_timeout(wait) {
+                Ok(()) => {
+                    thread::sleep(Duration::from_millis(30));
+                    let _ = events.try_recv();
+                    next_refresh = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     });
-    (rx, artwork_size)
+    (rx, monitor)
 }
 
 fn read_player(bus: &gio::DBusConnection, name: String) -> Option<Player> {

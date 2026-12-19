@@ -215,6 +215,10 @@ impl ArtworkCache {
         }
     }
 
+    pub fn pending(&self) -> bool {
+        self.entries.values().any(|entry| entry.pending)
+    }
+
     pub fn begin_update(&mut self) {
         for (job, path) in self.completed.try_iter() {
             if let Some(entry) = self.entries.get_mut(&job.key)

@@ -2,7 +2,7 @@ use glib::variant::ToVariant;
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     rc::Rc,
 };
 
@@ -42,12 +42,20 @@ impl TrayItem {
     }
 }
 
+struct WatchedItem {
+    current: TrayItem,
+    _subscriptions: [gio::SignalSubscription; 2],
+    pending: bool,
+    dirty: bool,
+}
+
 struct Inner {
     bus: gio::DBusConnection,
-    items: RefCell<BTreeMap<String, TrayItem>>,
-    pending: RefCell<BTreeSet<String>>,
+    items: RefCell<BTreeMap<String, WatchedItem>>,
     revision: Cell<u64>,
     own_watcher: Cell<bool>,
+    registered: Cell<bool>,
+    watcher_revision: Cell<u64>,
 }
 
 pub struct Tray {
@@ -70,9 +78,10 @@ impl Tray {
         let inner = Rc::new(Inner {
             bus: bus.clone(),
             items: RefCell::new(BTreeMap::new()),
-            pending: RefCell::new(BTreeSet::new()),
             revision: Cell::new(0),
             own_watcher: Cell::new(false),
+            registered: Cell::new(false),
+            watcher_revision: Cell::new(0),
         });
         let info = gio::DBusNodeInfo::for_xml(XML)?
             .lookup_interface(WATCHER)
@@ -149,7 +158,7 @@ impl Tray {
             },
             move |_, _| {
                 lost.own_watcher.set(false);
-                register_external_host(&lost);
+                sync_external_host(&lost);
             },
         );
         let state = inner.clone();
@@ -161,10 +170,20 @@ impl Tray {
             None,
             gio::DBusSignalFlags::NONE,
             move |signal| {
-                if let Some((name, old, new)) = signal.parameters.get::<(String, String, String)>()
-                    && !old.is_empty()
-                    && new.is_empty()
-                {
+                let Some((name, old, new)) = signal.parameters.get::<(String, String, String)>()
+                else {
+                    return;
+                };
+                if name == WATCHER {
+                    state.registered.set(false);
+                    state
+                        .watcher_revision
+                        .set(state.watcher_revision.get().wrapping_add(1));
+                    if !new.is_empty() && state.bus.unique_name().as_deref() != Some(new.as_str()) {
+                        sync_external_host(&state);
+                    }
+                }
+                if !old.is_empty() && new.is_empty() {
                     let addresses: Vec<_> = state
                         .items
                         .borrow()
@@ -228,7 +247,7 @@ impl Tray {
             refresh_item(&self.inner, address);
         }
         if !self.inner.own_watcher.get() {
-            register_external_host(&self.inner);
+            sync_external_host(&self.inner);
         }
     }
 
@@ -237,14 +256,14 @@ impl Tray {
         view.buttons.retain(|address, view| {
             let keep = items
                 .get(address)
-                .is_some_and(|item| item.string("Status") != "Passive");
+                .is_some_and(|item| item.current.string("Status") != "Passive");
             if !keep {
                 container.remove(&view.button);
             }
             keep
         });
         let mut previous: Option<gtk::Widget> = None;
-        for item in items.values() {
+        for item in items.values().map(|watched| &watched.current) {
             if item.string("Status") == "Passive" {
                 continue;
             }
@@ -377,22 +396,61 @@ fn update_button(button: &gtk::Button, item: &TrayItem, previous: Option<&TrayIt
 }
 
 fn add_item(state: &Rc<Inner>, address: &str) {
-    if !state.items.borrow().contains_key(address) {
-        state.items.borrow_mut().insert(
-            address.into(),
-            TrayItem {
+    if state.items.borrow().contains_key(address) {
+        return;
+    }
+    let (name, path) = address_parts(address);
+    let subscribe = |interface: &str, member: Option<&str>, arg: Option<&str>| {
+        let weak = Rc::downgrade(state);
+        let address = address.to_owned();
+        state.bus.subscribe_to_signal(
+            Some(name),
+            Some(interface),
+            member,
+            Some(path),
+            arg,
+            gio::DBusSignalFlags::NONE,
+            move |_| {
+                if let Some(state) = weak.upgrade() {
+                    refresh_item(&state, address.clone());
+                }
+            },
+        )
+    };
+    state.items.borrow_mut().insert(
+        address.into(),
+        WatchedItem {
+            current: TrayItem {
                 address: address.into(),
                 props: HashMap::new(),
             },
-        );
-        state.revision.set(state.revision.get().wrapping_add(1));
-    }
+            _subscriptions: [
+                subscribe(ITEM, None, None),
+                subscribe(
+                    "org.freedesktop.DBus.Properties",
+                    Some("PropertiesChanged"),
+                    Some(ITEM),
+                ),
+            ],
+            pending: false,
+            dirty: false,
+        },
+    );
+    state.revision.set(state.revision.get().wrapping_add(1));
     refresh_item(state, address.into());
 }
 
 fn refresh_item(state: &Rc<Inner>, address: String) {
-    if !state.pending.borrow_mut().insert(address.clone()) {
-        return;
+    {
+        let mut items = state.items.borrow_mut();
+        let Some(item) = items.get_mut(&address) else {
+            return;
+        };
+        if item.pending {
+            item.dirty = true;
+            return;
+        }
+        item.pending = true;
     }
     let (name, path) = address_parts(&address);
     let name = name.to_owned();
@@ -409,23 +467,34 @@ fn refresh_item(state: &Rc<Inner>, address: String) {
         1000,
         gio::Cancellable::NONE,
         move |result| {
-            state_copy.pending.borrow_mut().remove(&address);
+            let mut items = state_copy.items.borrow_mut();
+            let Some(item) = items.get_mut(&address) else {
+                return;
+            };
+            item.pending = false;
             if let Ok(reply) = result
                 && let Some((props,)) = reply.get::<(HashMap<String, glib::Variant>,)>()
-                && let Some(item) = state_copy.items.borrow_mut().get_mut(&address)
-                && item.props != props
+                && item.current.props != props
             {
-                item.props = props;
+                item.current.props = props;
                 state_copy
                     .revision
                     .set(state_copy.revision.get().wrapping_add(1));
+            }
+            if std::mem::take(&mut item.dirty) {
+                drop(items);
+                refresh_item(&state_copy, address);
             }
         },
     );
 }
 
-fn register_external_host(state: &Rc<Inner>) {
-    if let Some(name) = state.bus.unique_name() {
+fn sync_external_host(state: &Rc<Inner>) {
+    let revision = state.watcher_revision.get();
+    if let Some(name) = state.bus.unique_name()
+        && !state.registered.replace(true)
+    {
+        let registered = state.clone();
         state.bus.call(
             Some(WATCHER),
             WATCHER_PATH,
@@ -436,7 +505,11 @@ fn register_external_host(state: &Rc<Inner>) {
             gio::DBusCallFlags::NONE,
             1000,
             gio::Cancellable::NONE,
-            |_| {},
+            move |reply| {
+                if reply.is_err() && registered.watcher_revision.get() == revision {
+                    registered.registered.set(false);
+                }
+            },
         );
     }
     let state_copy = state.clone();
@@ -451,10 +524,22 @@ fn register_external_host(state: &Rc<Inner>) {
         1000,
         gio::Cancellable::NONE,
         move |result| {
-            if let Ok(reply) = result
+            if !state_copy.own_watcher.get()
+                && state_copy.watcher_revision.get() == revision
+                && let Ok(reply) = result
                 && let Some((value,)) = reply.get::<(glib::Variant,)>()
+                && let Some(addresses) = value.get::<Vec<String>>()
             {
-                for address in value.get::<Vec<String>>().unwrap_or_default() {
+                let mut items = state_copy.items.borrow_mut();
+                let count = items.len();
+                items.retain(|address, _| addresses.contains(address));
+                if items.len() != count {
+                    state_copy
+                        .revision
+                        .set(state_copy.revision.get().wrapping_add(1));
+                }
+                drop(items);
+                for address in addresses {
                     add_item(&state_copy, &address);
                 }
             }

@@ -6,7 +6,10 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        OnceLock,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::Duration,
 };
@@ -40,22 +43,39 @@ fn request_at(path: &std::path::Path, value: &Value) -> io::Result<Value> {
     writeln!(stream, "{value}")?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
-    let response: Value = serde_json::from_str(&line).map_err(io::Error::other)?;
+    let mut response: Value = serde_json::from_str(&line).map_err(io::Error::other)?;
     if let Some(error) = response.get("Err") {
         return Err(io::Error::other(error.to_string()));
     }
     response
-        .get("Ok")
-        .cloned()
+        .get_mut("Ok")
+        .map(Value::take)
         .ok_or_else(|| io::Error::other("invalid Niri response"))
 }
 
 pub fn action(value: Value) {
-    thread::spawn(move || {
-        if let Err(e) = request(&json!({"Action": value})) {
-            eprintln!("Niri action failed: {e}");
-        }
+    actions(vec![value]);
+}
+
+pub fn actions(batch: Vec<Value>) {
+    static QUEUE: OnceLock<Sender<Vec<Value>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Vec<Value>>();
+        thread::spawn(move || {
+            for batch in rx {
+                for action in batch {
+                    if let Err(error) = request(&json!({"Action": action})) {
+                        eprintln!("Niri action failed: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        tx
     });
+    if queue.send(batch).is_err() {
+        eprintln!("Niri action queue disconnected");
+    }
 }
 
 fn event_stream_at(path: &std::path::Path, timeout: Duration) -> io::Result<BufReader<UnixStream>> {
@@ -124,10 +144,10 @@ pub fn start() -> (Receiver<Message>, Sender<()>) {
     });
     thread::spawn(move || {
         loop {
-            if let Ok(response) = request(&json!("Outputs"))
-                && let Some(outputs) = response.get("Outputs")
+            if let Ok(mut response) = request(&json!("Outputs"))
+                && let Some(outputs) = response.get_mut("Outputs")
             {
-                match serde_json::from_value(outputs.clone()) {
+                match serde_json::from_value(outputs.take()) {
                     Ok(outputs) => {
                         if tx.send(Message::Outputs(outputs)).is_err() {
                             return;

@@ -31,7 +31,7 @@ pub struct Window {
     pub layout: Value,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct LogicalOutput {
     pub width: u32,
     pub height: u32,
@@ -67,17 +67,24 @@ impl State {
     }
 
     pub fn active_on(&self, output: &str) -> Option<&Workspace> {
-        self.workspaces_on(output).into_iter().find(|w| w.is_active)
+        self.workspaces
+            .values()
+            .filter(|workspace| workspace.is_active && workspace.output.as_deref() == Some(output))
+            .min_by_key(|workspace| (workspace.idx, workspace.id))
     }
 
     pub fn windows_on(&self, output: &str) -> Vec<&Window> {
         let Some(workspace) = self.active_on(output) else {
             return Vec::new();
         };
+        self.windows_for(workspace.id)
+    }
+
+    pub fn windows_for(&self, workspace_id: u64) -> Vec<&Window> {
         let mut windows: Vec<_> = self
             .windows
             .values()
-            .filter(|w| w.workspace_id == Some(workspace.id))
+            .filter(|w| w.workspace_id == Some(workspace_id))
             .collect();
         windows.sort_by(|a, b| {
             let x = |w: &Window| {
@@ -97,11 +104,11 @@ impl State {
         let id = || data["id"].as_u64().unwrap_or(u64::MAX);
         match name.as_str() {
             "WorkspacesChanged" => {
-                let items: Vec<Workspace> = serde_json::from_value(data["workspaces"].clone())?;
+                let items = Vec::<Workspace>::deserialize(&data["workspaces"])?;
                 self.workspaces = items.into_iter().map(|w| (w.id, w)).collect();
             }
             "WindowsChanged" => {
-                let items: Vec<Window> = serde_json::from_value(data["windows"].clone())?;
+                let items = Vec::<Window>::deserialize(&data["windows"])?;
                 self.windows = items.into_iter().map(|w| (w.id, w)).collect();
             }
             "WorkspaceActivated" => {
@@ -135,7 +142,7 @@ impl State {
                 }
             }
             "WindowOpenedOrChanged" => {
-                let window: Window = serde_json::from_value(data["window"].clone())?;
+                let window = Window::deserialize(&data["window"])?;
                 if window.is_focused {
                     for w in self.windows.values_mut() {
                         w.is_focused = false;

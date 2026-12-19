@@ -2,8 +2,9 @@ use kdl::{KdlDocument, KdlNode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -117,6 +118,51 @@ pub struct Config {
     pub overview_zoom: f64,
 }
 
+#[derive(PartialEq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn stamp(path: &Path) -> Result<FileStamp, std::io::ErrorKind> {
+    let metadata = fs::metadata(path).map_err(|error| error.kind())?;
+    Ok(FileStamp {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        size: metadata.len(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+#[derive(Default)]
+pub struct ConfigWatcher {
+    files: BTreeMap<PathBuf, Result<FileStamp, std::io::ErrorKind>>,
+}
+
+impl ConfigWatcher {
+    fn track(&mut self, path: &Path) -> bool {
+        let current = stamp(path);
+        let missing = matches!(current, Err(std::io::ErrorKind::NotFound));
+        self.files.insert(path.to_path_buf(), current);
+        !missing
+    }
+
+    pub fn changed(&self) -> bool {
+        self.files
+            .iter()
+            .any(|(path, previous)| stamp(path) != *previous)
+    }
+
+    pub fn load(&mut self) -> Result<Config, String> {
+        self.files.clear();
+        Config::read_at(&config_home().join("astal-shell"), None, self)
+    }
+}
+
 pub fn config_home() -> PathBuf {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|p| !p.is_empty())
@@ -136,10 +182,21 @@ fn read_optional<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>,
 
 impl Config {
     pub fn load() -> Result<Self, String> {
-        Self::from_directory(&config_home().join("astal-shell"), None)
+        ConfigWatcher::default().load()
     }
 
     pub fn from_directory(directory: &Path, niri_path: Option<&Path>) -> Result<Self, String> {
+        Self::read_at(directory, niri_path, &mut ConfigWatcher::default())
+    }
+
+    fn read_at(
+        directory: &Path,
+        niri_path: Option<&Path>,
+        watcher: &mut ConfigWatcher,
+    ) -> Result<Self, String> {
+        for name in ["config.json", "theme.json", "quickSettings.json"] {
+            watcher.track(&directory.join(name));
+        }
         let settings: Settings = read_optional(&directory.join("config.json"))?.unwrap_or_default();
         if !(0..=64).contains(&settings.clearance) || settings.reveal_delay_ms > 10_000 {
             return Err("clearance must be 0..64 and revealDelayMs must be 0..10000".into());
@@ -189,7 +246,7 @@ impl Config {
             .unwrap_or_else(|| config_home().join("niri/config.kdl"));
         let zoom = match settings.overview_zoom {
             Some(zoom) => zoom,
-            None => read_overview_zoom(&path)?,
+            None => tracked_zoom(&path, watcher)?,
         };
         Ok(Self {
             settings,
@@ -285,11 +342,13 @@ impl Config {
 }
 
 pub fn read_overview_zoom(path: &Path) -> Result<f64, String> {
+    tracked_zoom(path, &mut ConfigWatcher::default())
+}
+
+fn tracked_zoom(path: &Path, watcher: &mut ConfigWatcher) -> Result<f64, String> {
     let mut stack = BTreeSet::new();
     let mut zoom = 0.5;
-    if path.exists() {
-        visit_config(path, &mut stack, &mut zoom)?;
-    }
+    visit_config(path, true, watcher, &mut stack, &mut zoom)?;
     Ok(zoom)
 }
 
@@ -298,7 +357,16 @@ fn number(node: &KdlNode) -> Option<f64> {
         .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
 }
 
-fn visit_config(path: &Path, stack: &mut BTreeSet<PathBuf>, zoom: &mut f64) -> Result<(), String> {
+fn visit_config(
+    path: &Path,
+    optional: bool,
+    watcher: &mut ConfigWatcher,
+    stack: &mut BTreeSet<PathBuf>,
+    zoom: &mut f64,
+) -> Result<(), String> {
+    if !watcher.track(path) && optional {
+        return Ok(());
+    }
     // Canonicalize only for cycle detection. Includes remain relative to the
     // config's lexical location, including Home Manager's store symlinks.
     let canonical = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -331,9 +399,7 @@ fn visit_config(path: &Path, stack: &mut BTreeSet<PathBuf>, zoom: &mut f64) -> R
                         .get("optional")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    if include.exists() || !optional {
-                        visit_config(&include, stack, zoom)?;
-                    }
+                    visit_config(&include, optional, watcher, stack, zoom)?;
                 }
             }
             _ => {}
@@ -350,6 +416,35 @@ mod tests {
         let p = env::temp_dir().join(format!("astal-shell-{}-{name}", std::process::id()));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn tracks_missing_includes_symlink_replacements_and_repaired_files() {
+        let directory = fixture("watch");
+        let root = directory.join("config.kdl");
+        let include = directory.join("optional.kdl");
+        fs::write(&root, "include \"optional.kdl\" optional=#true\n").unwrap();
+        let mut watcher = ConfigWatcher::default();
+        let read = |watcher: &mut ConfigWatcher| Config::read_at(&directory, Some(&root), watcher);
+        assert_eq!(read(&mut watcher).unwrap().overview_zoom, 0.5);
+        assert!(!watcher.changed());
+        fs::write(directory.join("a"), "overview {\n zoom 0.6\n}\n").unwrap();
+        std::os::unix::fs::symlink("a", &include).unwrap();
+        assert!(watcher.changed());
+        assert_eq!(read(&mut watcher).unwrap().overview_zoom, 0.6);
+        fs::write(directory.join("b"), "overview {\n zoom 0.4\n}\n").unwrap();
+        std::os::unix::fs::symlink("b", directory.join("next")).unwrap();
+        fs::rename(directory.join("next"), &include).unwrap();
+        assert!(watcher.changed());
+        assert_eq!(read(&mut watcher).unwrap().overview_zoom, 0.4);
+        fs::write(&include, "overview {").unwrap();
+        assert!(watcher.changed());
+        assert!(read(&mut watcher).is_err());
+        assert!(!watcher.changed());
+        fs::remove_file(&include).unwrap();
+        assert!(watcher.changed());
+        assert_eq!(read(&mut watcher).unwrap().overview_zoom, 0.5);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

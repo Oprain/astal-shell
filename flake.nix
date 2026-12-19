@@ -21,7 +21,7 @@
       # packages). Adwaita is only a fallback, never a forced theme.
       preFixup = ''
         gappsWrapperArgs+=(
-          --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bash pkgs.curl pkgs.wireplumber pkgs.brightnessctl pkgs.systemd pkgs.niri ]}
+          --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bash pkgs.curl pkgs.pipewire pkgs.wireplumber pkgs.brightnessctl pkgs.systemd pkgs.niri ]}
           --suffix XDG_DATA_DIRS : ${pkgs.adwaita-icon-theme}/share
         )
       '';
@@ -47,7 +47,7 @@
       default = pkgs.mkShell {
         packages = with pkgs; [
           rustc cargo rustfmt clippy pkg-config gtk4 gtk4-layer-shell
-          dbus wayland niri curl brightnessctl wireplumber ripgrep
+          dbus wayland niri curl brightnessctl pipewire wireplumber ripgrep
         ];
         RUST_BACKTRACE = "1";
         shellHook = ''
