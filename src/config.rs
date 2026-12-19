@@ -302,7 +302,10 @@ impl Config {
              .media-title, .muted {{ font-size: {small}; color: {secondary_fg}; opacity: {medium}; }}
              .media-text {{ margin-left: {small_space}; margin-right: {small_space}; }}
              .cover-art {{ border-radius: {medium_radius}; border: 2px solid {border}; }}
-             .panel .cover-control {{ padding: 0; border-radius: {large_radius}; background: {overlay}; }}
+             .panel .cover-control {{ padding: 0; border-radius: {large_radius}; background: {overlay}; opacity: 0; }}
+             .panel .cover-art:hover .cover-control, .panel .cover-control:focus {{ opacity: 1; }}
+             .panel .media-controls button {{ min-width: 28px; min-height: 28px; padding: 0; margin: 0; border-radius: {large_radius}; -gtk-icon-size: 16px; }}
+             .panel .media-controls button:disabled {{ opacity: 0.4; }}
              .osd {{ padding: {medium_space}; font-size: {large}; border-radius: {large_radius}; }}
              .confirm {{ padding: {large_space}; }}
              .confirm-title {{ font-size: {large}; font-weight: {bold}; }}

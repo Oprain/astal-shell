@@ -1,5 +1,6 @@
 use glib::variant::ToVariant;
 use gtk::{gio, glib, prelude::*};
+use gtk4_layer_shell::{Edge, LayerShell};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -36,9 +37,34 @@ pub struct View {
     buttons: BTreeMap<String, ItemView>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Click {
+    Activate,
+    PreferMenu,
+    MenuOnly,
+}
+
 impl TrayItem {
     fn string(&self, key: &str) -> &str {
         self.props.get(key).and_then(|v| v.str()).unwrap_or("")
+    }
+
+    fn menu_path(&self) -> Option<&str> {
+        let path = self.string("Menu");
+        (!matches!(path, "" | "/" | "/NO_DBUSMENU") && glib::Variant::is_object_path(path))
+            .then_some(path)
+    }
+
+    fn primary_click(&self) -> Click {
+        match self
+            .props
+            .get("ItemIsMenu")
+            .and_then(|value| value.get::<bool>())
+        {
+            Some(true) => Click::MenuOnly,
+            None if self.menu_path().is_some() => Click::PreferMenu,
+            _ => Click::Activate,
+        }
     }
 }
 
@@ -277,43 +303,35 @@ impl Tray {
             let button = gtk::Button::new();
             update_button(&button, item, None);
             let current_item = Rc::new(RefCell::new(item.clone()));
+            let popup = Rc::new(Popup::default());
+            let primary = popup.clone();
             let bus = self.inner.bus.clone();
             let item_copy = current_item.clone();
             button.connect_clicked(move |button| {
-                let item_copy = item_copy.borrow();
-                if item_copy
-                    .props
-                    .get("ItemIsMenu")
-                    .and_then(|v| v.get::<bool>())
-                    .unwrap_or(false)
-                {
-                    show_menu(&bus, &item_copy, button);
-                } else {
-                    item_call(
-                        &bus,
-                        &item_copy.address,
-                        "Activate",
-                        &(0_i32, 0_i32).to_variant(),
-                    );
-                }
+                let item = item_copy.borrow();
+                primary.dispatch(&bus, &item, button, item.primary_click());
             });
             for mouse_button in [2, 3] {
                 let click = gtk::GestureClick::new();
                 click.set_button(mouse_button);
                 let bus = self.inner.bus.clone();
                 let item_copy = current_item.clone();
+                let popup = popup.clone();
                 let weak_button = button.downgrade();
                 click.connect_pressed(move |gesture, _, _, _| {
+                    let Some(button) = weak_button.upgrade() else {
+                        return;
+                    };
                     let item_copy = item_copy.borrow();
                     if mouse_button == 2 {
                         item_call(
                             &bus,
                             &item_copy.address,
                             "SecondaryActivate",
-                            &(0_i32, 0_i32).to_variant(),
+                            &button_position(&button).to_variant(),
                         );
-                    } else if let Some(button) = weak_button.upgrade() {
-                        show_menu(&bus, &item_copy, &button);
+                    } else {
+                        popup.dispatch(&bus, &item_copy, &button, Click::MenuOnly);
                     }
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                 });
@@ -338,17 +356,8 @@ impl Tray {
                 glib::Propagation::Stop
             });
             button.add_controller(scroll);
-            button.connect_unmap(|button| {
-                let mut child = button.first_child();
-                while let Some(widget) = child {
-                    child = widget.next_sibling();
-                    if let Ok(popover) = widget.downcast::<gtk::Popover>() {
-                        popover.popdown();
-                        if popover.parent().is_some() {
-                            popover.unparent();
-                        }
-                    }
-                }
+            button.connect_unmap(move |_| {
+                popup.dismiss();
             });
             container.append(&button);
             container.reorder_child_after(&button, previous.as_ref());
@@ -634,80 +643,159 @@ fn item_image(item: &TrayItem) -> gtk::Image {
     image
 }
 
-fn show_menu(bus: &gio::DBusConnection, item: &TrayItem, button: &gtk::Button) {
-    let path = item.string("Menu");
-    if path.is_empty() || path == "/" {
-        item_call(
-            bus,
-            &item.address,
-            "ContextMenu",
-            &(0_i32, 0_i32).to_variant(),
-        );
-        return;
-    }
-    let (name, _) = address_parts(&item.address);
-    let bus_copy = bus.clone();
-    let name_copy = name.to_owned();
-    let path_copy = path.to_owned();
-    let weak_button = button.downgrade();
-    bus.call(
-        Some(name),
-        path,
-        "com.canonical.dbusmenu",
-        "AboutToShow",
-        Some(&(0_i32,).to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        700,
-        gio::Cancellable::NONE,
-        move |_| load_menu(&bus_copy, &name_copy, &path_copy, weak_button),
+fn button_position(button: &gtk::Button) -> (i32, i32) {
+    let Some(window) = button.root().and_downcast::<gtk::Window>() else {
+        return (0, 0);
+    };
+    let Some(bounds) = button.compute_bounds(&window) else {
+        return (0, 0);
+    };
+    let mut position = (
+        (bounds.x() + bounds.width() / 2.).round() as i32,
+        (bounds.y() + bounds.height() / 2.).round() as i32,
     );
+    if window.is_layer_window()
+        && let Some(monitor) = window.monitor()
+    {
+        let geometry = monitor.geometry();
+        position.0 += geometry.x() + window.margin(Edge::Left);
+        position.1 += geometry.y() + window.margin(Edge::Top);
+    }
+    position
 }
 
-fn load_menu(
-    bus: &gio::DBusConnection,
-    name: &str,
-    path: &str,
-    weak_button: glib::WeakRef<gtk::Button>,
-) {
-    let bus_copy = bus.clone();
-    let name_copy = name.to_owned();
-    let path_copy = path.to_owned();
-    bus.call(
-        Some(name),
-        path,
-        "com.canonical.dbusmenu",
-        "GetLayout",
-        Some(&(0_i32, -1_i32, Vec::<String>::new()).to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        1000,
-        gio::Cancellable::NONE,
-        move |result| {
-            let Some(button) = weak_button.upgrade() else {
+#[derive(Default)]
+struct Popup {
+    request: RefCell<Option<glib::JoinHandle<()>>>,
+    visible: glib::WeakRef<gtk::Popover>,
+}
+
+impl Popup {
+    fn dismiss(&self) -> bool {
+        if let Some(request) = self.request.take() {
+            request.abort();
+        }
+        if let Some(popover) = self.visible.upgrade() {
+            self.visible.set(None);
+            popover.popdown();
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn dispatch(
+        self: &Rc<Self>,
+        bus: &gio::DBusConnection,
+        item: &TrayItem,
+        button: &gtk::Button,
+        click: Click,
+    ) {
+        if self.dismiss() {
+            return;
+        }
+        let position = button_position(button).to_variant();
+        let address = item.address.clone();
+        let menu = item.menu_path().map(str::to_owned);
+        let bus = bus.clone();
+        let weak_button = button.downgrade();
+        let weak_popup = Rc::downgrade(self);
+        let request = glib::spawn_future_local(async move {
+            let (name, path) = address_parts(&address);
+            if click == Click::Activate {
+                match bus
+                    .call_future(
+                        Some(name),
+                        path,
+                        ITEM,
+                        "Activate",
+                        Some(&position),
+                        None,
+                        gio::DBusCallFlags::NONE,
+                        1000,
+                    )
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(error)
+                        if error.matches(gio::DBusError::UnknownMethod)
+                            || error.matches(gio::DBusError::NotSupported) => {}
+                    Err(error) => {
+                        eprintln!("Tray activation: {error}");
+                        return;
+                    }
+                }
+            }
+            let rows = match menu {
+                Some(path) => load_menu(&bus, name, &path).await,
+                None => None,
+            };
+            let Some(button) = weak_button.upgrade().filter(|button| button.is_mapped()) else {
                 return;
             };
-            if !button.is_mapped() {
-                return;
-            }
-            let Ok(reply) = result else {
+            let Some(rows) = rows else {
+                let method = if click == Click::PreferMenu {
+                    "Activate"
+                } else {
+                    "ContextMenu"
+                };
+                item_call(&bus, &address, method, &position);
                 return;
             };
-            if reply.n_children() != 2 {
+            let Some(popup) = weak_popup.upgrade() else {
                 return;
-            }
+            };
             let popover = gtk::Popover::new();
+            popup.visible.set(Some(&popover));
+            popover.set_position(gtk::PositionType::Bottom);
             popover.set_parent(&button);
-            let rows = menu_rows(&bus_copy, &name_copy, &path_copy, &reply.child_value(1), 0);
             popover.set_child(Some(&rows));
-            popover.connect_closed(|p| {
-                if p.parent().is_some() {
-                    p.unparent();
+            popover.connect_closed(move |popover| {
+                if let Some(popup) = weak_popup.upgrade()
+                    && popup.visible.upgrade().as_ref() == Some(popover)
+                {
+                    popup.visible.set(None);
+                }
+                if popover.parent().is_some() {
+                    popover.unparent();
                 }
             });
             popover.popup();
-        },
-    );
+        });
+        self.request.replace(Some(request));
+    }
+}
+
+async fn load_menu(bus: &gio::DBusConnection, name: &str, path: &str) -> Option<gtk::Box> {
+    let _ = bus
+        .call_future(
+            Some(name),
+            path,
+            "com.canonical.dbusmenu",
+            "AboutToShow",
+            Some(&(0_i32,).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            700,
+        )
+        .await;
+    let reply = bus
+        .call_future(
+            Some(name),
+            path,
+            "com.canonical.dbusmenu",
+            "GetLayout",
+            Some(&(0_i32, -1_i32, Vec::<String>::new()).to_variant()),
+            Some(glib::VariantTy::new("(u(ia{sv}av))").unwrap()),
+            gio::DBusCallFlags::NONE,
+            1000,
+        )
+        .await
+        .ok()?;
+    let rows = menu_rows(bus, name, path, &reply.child_value(1), 0);
+    rows.first_child().map(|_| rows)
 }
 
 fn menu_rows(
@@ -726,7 +814,7 @@ fn menu_rows(
         let Some(child) = children.child_value(index).as_variant() else {
             continue;
         };
-        if child.n_children() != 3 {
+        if child.type_().as_str() != "(ia{sv}av)" {
             continue;
         }
         let id = child.child_value(0).get::<i32>().unwrap_or(0);
@@ -796,4 +884,31 @@ fn menu_rows(
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_click_honors_menu_flags_and_unavailable_menu_paths() {
+        let mut item = TrayItem {
+            address: "org.example.Tray/StatusNotifierItem".into(),
+            props: HashMap::new(),
+        };
+        assert_eq!(item.primary_click(), Click::Activate);
+        for path in ["/", "/NO_DBUSMENU", "invalid"] {
+            item.props.insert("Menu".into(), path.to_variant());
+            assert_eq!(item.primary_click(), Click::Activate);
+        }
+        let menu = glib::variant::ObjectPath::try_from("/Menu").unwrap();
+        item.props.insert("Menu".into(), menu.to_variant());
+        assert_eq!(item.primary_click(), Click::PreferMenu);
+        item.props.insert("ItemIsMenu".into(), false.to_variant());
+        assert_eq!(item.primary_click(), Click::Activate);
+        item.props.insert("ItemIsMenu".into(), true.to_variant());
+        assert_eq!(item.primary_click(), Click::MenuOnly);
+        item.props.remove("Menu");
+        assert_eq!(item.primary_click(), Click::MenuOnly);
+    }
 }

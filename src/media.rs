@@ -27,6 +27,7 @@ pub struct Player {
     pub cover: Option<PathBuf>,
     pub playing: bool,
     pub toggle_method: Option<&'static str>,
+    pub can_previous: bool,
     pub can_next: bool,
 }
 
@@ -88,6 +89,7 @@ fn subscribe(notify: &SyncSender<()>) -> Vec<gio::SignalSubscription> {
                             | "CanControl"
                             | "CanPause"
                             | "CanPlay"
+                            | "CanGoPrevious"
                             | "CanGoNext"
                     )
                 })
@@ -240,6 +242,7 @@ fn player_from_properties(name: String, props: &HashMap<String, glib::Variant>) 
         cover: None,
         playing,
         toggle_method,
+        can_previous: can_control && boolean("CanGoPrevious"),
         can_next: can_control && boolean("CanGoNext"),
     })
 }
@@ -305,6 +308,8 @@ impl Textures {
 struct Row {
     row: gtk::Box,
     image: gtk::Picture,
+    cover_play: gtk::Button,
+    previous: gtk::Button,
     play: gtk::Button,
     next: gtk::Button,
     artist: gtk::Label,
@@ -313,55 +318,40 @@ struct Row {
     cover: Option<PathBuf>,
 }
 
+fn skip_button(player: &Player, method: &'static str, name: &str, icon: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_widget_name(name);
+    button.set_tooltip_text(Some(method));
+    let bus_name = player.bus_name.clone();
+    button.connect_clicked(move |button| {
+        if button.is_sensitive() {
+            action(&bus_name, method);
+        }
+    });
+    button
+}
+
 impl Row {
     fn new(player: &Player) -> Self {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.set_widget_name("media-player");
+        row.set_valign(gtk::Align::Center);
         let cover = gtk::Overlay::new();
         cover.set_widget_name("media-cover");
         cover.add_css_class("cover-art");
+        cover.set_valign(gtk::Align::Center);
         cover.set_overflow(gtk::Overflow::Hidden);
         let image = gtk::Picture::new();
         image.set_widget_name("media-artwork");
         image.set_size_request(36, 36);
         image.set_content_fit(gtk::ContentFit::Cover);
         cover.set_child(Some(&image));
-        let play = gtk::Button::new();
-        play.set_widget_name("media-play-pause");
-        play.add_css_class("cover-control");
-        play.set_halign(gtk::Align::Center);
-        play.set_valign(gtk::Align::Center);
-        play.set_tooltip_text(Some("Play / pause"));
-        let name = player.bus_name.clone();
-        let method = Rc::new(Cell::new(player.toggle_method));
-        let current_method = method.clone();
-        play.connect_clicked(move |_| {
-            if let Some(method) = current_method.get() {
-                action(&name, method);
-            }
-        });
-        play.set_opacity(0.);
-        cover.add_overlay(&play);
-        let hover = gtk::EventControllerMotion::new();
-        let weak = play.downgrade();
-        hover.connect_enter(move |_, _, _| {
-            if let Some(play) = weak.upgrade() {
-                play.set_opacity(1.);
-            }
-        });
-        let weak = play.downgrade();
-        hover.connect_leave(move |_| {
-            if let Some(play) = weak.upgrade() {
-                play.set_opacity(0.);
-            }
-        });
-        cover.add_controller(hover);
-        let weak = play.downgrade();
-        play.connect_has_focus_notify(move |button| {
-            if let Some(play) = weak.upgrade() {
-                play.set_opacity(if button.has_focus() { 1. } else { 0. });
-            }
-        });
+        let cover_play = gtk::Button::new();
+        cover_play.set_widget_name("media-cover-toggle");
+        cover_play.add_css_class("cover-control");
+        cover_play.set_halign(gtk::Align::Center);
+        cover_play.set_valign(gtk::Align::Center);
+        cover.add_overlay(&cover_play);
         row.append(&cover);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
         text.add_css_class("media-text");
@@ -381,14 +371,38 @@ impl Row {
         label.set_max_width_chars(16);
         text.append(&label);
         row.append(&text);
-        let next = gtk::Button::from_icon_name("media-skip-forward-symbolic");
-        next.set_widget_name("media-next");
-        let name = player.bus_name.clone();
-        next.connect_clicked(move |_| action(&name, "Next"));
-        row.append(&next);
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        controls.add_css_class("media-controls");
+        controls.set_homogeneous(true);
+        controls.set_valign(gtk::Align::Center);
+        let previous = skip_button(
+            player,
+            "Previous",
+            "media-previous",
+            "media-skip-backward-symbolic",
+        );
+        let play = gtk::Button::new();
+        play.set_widget_name("media-play-pause");
+        let method = Rc::new(Cell::new(player.toggle_method));
+        for button in [&cover_play, &play] {
+            let name = player.bus_name.clone();
+            let current_method = method.clone();
+            button.connect_clicked(move |_| {
+                if let Some(method) = current_method.get() {
+                    action(&name, method);
+                }
+            });
+        }
+        let next = skip_button(player, "Next", "media-next", "media-skip-forward-symbolic");
+        controls.append(&previous);
+        controls.append(&play);
+        controls.append(&next);
+        row.append(&controls);
         Self {
             row,
             image,
+            cover_play,
+            previous,
             play,
             next,
             artist,
@@ -405,13 +419,18 @@ impl Row {
             self.cover = player.cover.clone();
         }
         self.method.set(player.toggle_method);
-        self.play.set_sensitive(player.toggle_method.is_some());
-        self.play.set_icon_name(if player.playing {
-            "media-playback-pause-symbolic"
+        let (icon, label) = if player.playing {
+            ("media-playback-pause-symbolic", "Pause")
         } else {
-            "media-playback-start-symbolic"
-        });
-        self.next.set_visible(player.can_next);
+            ("media-playback-start-symbolic", "Play")
+        };
+        for button in [&self.cover_play, &self.play] {
+            button.set_sensitive(player.toggle_method.is_some());
+            button.set_icon_name(icon);
+            button.set_tooltip_text(Some(label));
+        }
+        self.previous.set_sensitive(player.can_previous);
+        self.next.set_sensitive(player.can_next);
         self.artist.set_label(&player.artist);
         self.artist.set_visible(!player.artist.is_empty());
         self.title.set_label(&player.title);
@@ -469,9 +488,14 @@ mod tests {
             player_from_properties("org.mpris.MediaPlayer2.fixture".into(), props).unwrap()
         };
         assert_eq!(player(&props).toggle_method, None);
+        assert!(!player(&props).can_previous);
         assert!(player(&props).can_next);
 
         let mut paused = props.clone();
+        paused.insert("CanGoPrevious".into(), true.to_variant());
+        paused.insert("CanGoNext".into(), false.to_variant());
+        assert!(player(&paused).can_previous);
+        assert!(!player(&paused).can_next);
         paused.insert("PlaybackStatus".into(), "Paused".to_variant());
         assert_eq!(player(&paused).toggle_method, Some("Play"));
         paused.insert("CanPause".into(), true.to_variant());
@@ -481,9 +505,11 @@ mod tests {
 
         let mut playing = paused.clone();
         playing.insert("PlaybackStatus".into(), "Playing".to_variant());
+        playing.insert("CanGoNext".into(), true.to_variant());
         assert_eq!(player(&playing).toggle_method, Some("PlayPause"));
         playing.insert("CanControl".into(), false.to_variant());
         assert_eq!(player(&playing).toggle_method, None);
+        assert!(!player(&playing).can_previous);
         assert!(!player(&playing).can_next);
     }
 }

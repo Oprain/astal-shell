@@ -98,7 +98,9 @@ An explicit `overviewZoom` is also applied to managed Niri settings, keeping bot
 
 ## Features and configuration
 
-The top bar provides date/time, weather, MPRIS playback controls, network rates, CPU/RAM/disk meters, optional NVIDIA and battery status, configurable quick actions, and a StatusNotifier tray with D-Bus menus. Media shows separate artist/title lines and a cover with a play/pause control revealed on hover or keyboard focus. Local files and HTTP/HTTPS covers are supported; remote images download in the background to `$XDG_CACHE_HOME/astal-shell/artwork`, with image validation, a size limit and retry delay.
+The top bar provides date/time, weather, MPRIS playback controls, network rates, CPU/RAM/disk meters, optional NVIDIA and battery status, configurable quick actions, and a StatusNotifier tray with D-Bus menus. Each player has a row of previous, play/pause and next buttons. Unavailable actions stay visible but disabled. The cover also reveals a play/pause shortcut on hover or keyboard focus. Local files and HTTP/HTTPS covers are supported. Remote images download in the background to `$XDG_CACHE_HOME/astal-shell/artwork`, with image validation, a size limit and retry delay.
+
+Left-clicking a tray icon activates the application when it sets `ItemIsMenu` to false and opens the menu when it sets it to true. If the flag is missing, the shell prefers an exported menu and otherwise activates the application. Right-click requests the menu. Middle-click sends the secondary action.
 
 Battery tooltips include charging/discharging time estimates, health, energy, power, voltage, temperature and device details when available. Multiple batteries use energy-weighted aggregation, with charge-based sysfs data supported. Nighttime weather shows the approximate lunar phase and retains the weather description. The bottom dock supports focus/center, double-click maximize, right-click or long-press close, and wheel focus cycling on that output. Volume and brightness OSDs appear on the focused output, with a resettable timeout and clamped progress; amplified volume retains its percentage label.
 
