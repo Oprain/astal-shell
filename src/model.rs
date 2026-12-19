@@ -38,7 +38,7 @@ pub struct LogicalOutput {
     pub scale: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Output {
     pub name: String,
     pub logical: Option<LogicalOutput>,

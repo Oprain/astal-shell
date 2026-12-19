@@ -8,6 +8,8 @@ license = "GPL-3.0-only"
 autoexamples = false
 
 [dependencies]
+futures-channel = "0.3"
+futures-util = "0.3"
 gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
 gtk4-layer-shell = "0.7"
 kdl = { version = "6.5", features = ["v1-fallback"] }

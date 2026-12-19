@@ -6,6 +6,8 @@ version = 4
 name = "astal-shell"
 version = "0.2.0"
 dependencies = [
+ "futures-channel",
+ "futures-util",
  "gtk4",
  "gtk4-layer-shell",
  "kdl 6.5.0",

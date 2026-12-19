@@ -88,6 +88,14 @@ impl Osd {
 }
 
 impl Bars {
+    pub(super) fn osd_deadline(&self) -> Option<Instant> {
+        self.volume
+            .until
+            .into_iter()
+            .chain(self.brightness.until)
+            .min()
+    }
+
     pub(super) fn update_osds(&mut self, name: &str, frame: &Frame, size: OutputSize, ready: bool) {
         if frame.focused_output == Some(name) {
             if let Some(volume) = frame.volume_event {

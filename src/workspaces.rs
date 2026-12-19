@@ -32,6 +32,8 @@ pub struct WorkspaceIndicator {
     pub overlay: gtk::Overlay,
     pub marker: gtk::Box,
     fixed: gtk::Fixed,
+    active: glib::WeakRef<gtk::Button>,
+    queued: Cell<bool>,
     slide: Rc<RefCell<Option<Slide>>>,
     ticking: Rc<Cell<bool>>,
 }
@@ -54,12 +56,34 @@ impl WorkspaceIndicator {
             overlay,
             marker,
             fixed,
+            active: glib::WeakRef::new(),
+            queued: Cell::new(false),
             slide: Rc::new(RefCell::new(None)),
             ticking: Rc::new(Cell::new(false)),
         }
     }
 
-    pub fn update(&self, active: Option<&gtk::Button>) {
+    pub fn update(self: &Rc<Self>, active: Option<&gtk::Button>) {
+        self.active.set(active);
+        self.position(active);
+        if active.is_none() || self.queued.replace(true) {
+            return;
+        }
+        let indicator = Rc::downgrade(self);
+        let first_frame = Cell::new(true);
+        self.overlay.add_tick_callback(move |_, _| {
+            if first_frame.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(indicator) = indicator.upgrade() {
+                indicator.queued.set(false);
+                indicator.position(indicator.active.upgrade().as_ref());
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn position(&self, active: Option<&gtk::Button>) {
         let Some(active) = active else {
             self.marker.set_visible(false);
             self.slide.borrow_mut().take();

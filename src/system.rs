@@ -3,11 +3,12 @@ use crate::{
     config::WeatherSettings,
     weather::{self, WeatherDisplay},
 };
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Seek},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
@@ -214,27 +215,101 @@ fn battery() -> Option<(f64, String)> {
     battery::read_all(Path::new("/sys/class/power_supply"))
 }
 
-fn brightness() -> Option<f64> {
-    read_brightness(Path::new("/sys/class/backlight"))
+struct Backlight {
+    file: fs::File,
+    maximum: f64,
+    actual: bool,
+}
+
+impl Backlight {
+    fn discover(root: &Path) -> Option<(Self, f64)> {
+        let mut devices: Vec<_> = fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .map(|device| device.path())
+            .collect();
+        devices.sort();
+        for path in devices {
+            let Some(maximum) = battery::number(&path, "max_brightness").filter(|max| *max > 0.)
+            else {
+                continue;
+            };
+            for attribute in ["actual_brightness", "brightness"] {
+                let Ok(file) = fs::File::open(path.join(attribute)) else {
+                    continue;
+                };
+                let mut device = Self {
+                    file,
+                    maximum,
+                    actual: attribute == "actual_brightness",
+                };
+                if let Some(value) = device.read() {
+                    return Some((device, value));
+                }
+            }
+        }
+        None
+    }
+
+    fn read(&mut self) -> Option<f64> {
+        self.file.rewind().ok()?;
+        let mut bytes = [0; 64];
+        let size = self.file.read(&mut bytes).ok()?;
+        let value = std::str::from_utf8(&bytes[..size])
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()?;
+        value
+            .is_finite()
+            .then(|| (value / self.maximum).clamp(0., 1.))
+    }
+
+    fn wait(&mut self) -> Option<f64> {
+        let mut descriptor = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        let timeout = if self.actual { 1000 } else { 250 };
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+        if result < 0 || (result > 0 && descriptor.revents & libc::POLLPRI == 0) {
+            return None;
+        }
+        self.read()
+    }
 }
 
 pub fn read_brightness(root: &Path) -> Option<f64> {
-    let mut devices: Vec<_> = fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .map(|d| d.path())
-        .collect();
-    devices.sort();
-    for path in devices {
-        let current = battery::number(&path, "actual_brightness")
-            .or_else(|| battery::number(&path, "brightness"));
-        if let Some((current, max)) = current.zip(battery::number(&path, "max_brightness"))
-            && max > 0.
-        {
-            return Some((current / max).clamp(0., 1.));
+    Backlight::discover(root).map(|(_, value)| value)
+}
+
+fn watch_brightness(tx: UnboundedSender<Update>) {
+    let root = Path::new("/sys/class/backlight");
+    let mut last = None;
+    loop {
+        let Some((mut device, mut value)) = Backlight::discover(root) else {
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+        let opened = Instant::now();
+        loop {
+            if last != Some(value) {
+                last = Some(value);
+                if tx.unbounded_send(Update::Brightness(value)).is_err() {
+                    return;
+                }
+            }
+            if opened.elapsed() >= Duration::from_secs(30) {
+                break;
+            }
+            let Some(next) = device.wait() else {
+                thread::sleep(Duration::from_millis(250));
+                break;
+            };
+            value = next;
         }
     }
-    None
 }
 
 pub fn parse_volume(text: &str) -> Option<Volume> {
@@ -301,7 +376,7 @@ fn volume_events() -> io::Result<Receiver<()>> {
     Ok(events)
 }
 
-fn watch_volume(tx: Sender<Update>) {
+fn watch_volume(tx: UnboundedSender<Update>) {
     let mut last = None;
     let mut events = None;
     let mut retry = Instant::now();
@@ -322,7 +397,7 @@ fn watch_volume(tx: Sender<Update>) {
             && last.as_ref() != Some(&value)
         {
             last = Some(value.clone());
-            if tx.send(Update::Volume(value)).is_err() {
+            if tx.unbounded_send(Update::Volume(value)).is_err() {
                 return;
             }
         }
@@ -345,34 +420,29 @@ fn watch_volume(tx: Sender<Update>) {
     }
 }
 
-fn start_levels(tx: Sender<Update>) {
+fn start_levels(tx: UnboundedSender<Update>) {
     let brightness_tx = tx.clone();
-    thread::spawn(move || {
-        let mut last_brightness = None;
-        loop {
-            if let Some(value) = brightness()
-                && last_brightness != Some(value)
-            {
-                last_brightness = Some(value);
-                if brightness_tx.send(Update::Brightness(value)).is_err() {
-                    return;
-                }
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    });
+    thread::spawn(move || watch_brightness(brightness_tx));
     thread::spawn(move || watch_volume(tx));
 }
 
-pub fn start() -> Receiver<Update> {
-    let (tx, rx) = mpsc::channel();
+pub fn start(settings: Receiver<WeatherSettings>) -> (UnboundedReceiver<Update>, Sender<bool>) {
+    let (tx, rx) = unbounded();
+    let (visibility, changes) = mpsc::channel();
+    start_weather(tx.clone(), settings);
     // Keep slow GPU and disk queries out of the volume/brightness response path.
     start_levels(tx.clone());
     thread::spawn(move || {
         let mut previous_cpu = cpu_totals(&read("/proc/stat"));
         let mut previous_net = net_counters(&read("/proc/net/dev"));
         let mut previous_time = Instant::now();
+        let mut visible = false;
         loop {
+            match changes.recv_timeout(Duration::from_secs(2)) {
+                Ok(next) => visible = changes.try_iter().last().unwrap_or(next),
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
             let cpu = cpu_totals(&read("/proc/stat"));
             let cpu_load = if cpu.1 > previous_cpu.1 {
                 cpu.0.saturating_sub(previous_cpu.0) as f64 / (cpu.1 - previous_cpu.1) as f64
@@ -385,6 +455,9 @@ pub fn start() -> Receiver<Update> {
                 network_rates(&net, &previous_net, previous_time.elapsed().as_secs_f64());
             previous_time = Instant::now();
             previous_net = net;
+            if !visible {
+                continue;
+            }
             let gpu = if std::path::Path::new("/proc/driver/nvidia").exists() {
                 output(
                     "nvidia-smi",
@@ -409,7 +482,7 @@ pub fn start() -> Receiver<Update> {
                 None
             };
             if tx
-                .send(Update::Metrics(Metrics {
+                .unbounded_send(Update::Metrics(Metrics {
                     cpu: cpu_load.clamp(0., 1.),
                     memory: memory_usage(&read("/proc/meminfo")),
                     disk: disk_usage(),
@@ -422,13 +495,12 @@ pub fn start() -> Receiver<Update> {
             {
                 return;
             }
-            thread::sleep(Duration::from_secs(2));
         }
     });
-    rx
+    (rx, visibility)
 }
 
-pub fn start_weather(updates: Sender<Update>, settings: Receiver<WeatherSettings>) {
+fn start_weather(updates: UnboundedSender<Update>, settings: Receiver<WeatherSettings>) {
     thread::spawn(move || {
         let Ok(mut config) = settings.recv() else {
             return;
@@ -448,7 +520,7 @@ pub fn start_weather(updates: Sender<Update>, settings: Receiver<WeatherSettings
                 continue;
             }
             if let Some(display) = display
-                && updates.send(Update::Weather(display)).is_err()
+                && updates.unbounded_send(Update::Weather(display)).is_err()
             {
                 return;
             }
@@ -608,5 +680,11 @@ fn backlight_skips_invalid_devices_and_reads_actual_values() {
     fs::write(root.join("b-panel/brightness"), "80").unwrap();
     fs::write(root.join("b-panel/max_brightness"), "100").unwrap();
     assert_eq!(read_brightness(&root), Some(0.3));
+    let (mut device, _) = Backlight::discover(&root).unwrap();
+    fs::write(root.join("b-panel/actual_brightness"), "65").unwrap();
+    assert_eq!(device.read(), Some(0.65));
+    fs::write(root.join("b-panel/actual_brightness"), "invalid").unwrap();
+    assert_eq!(device.read(), None);
+    assert_eq!(read_brightness(&root), Some(0.8));
     fs::remove_dir_all(root).unwrap();
 }

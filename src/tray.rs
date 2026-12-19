@@ -78,7 +78,7 @@ struct WatchedItem {
 struct Inner {
     bus: gio::DBusConnection,
     items: RefCell<BTreeMap<String, WatchedItem>>,
-    revision: Cell<u64>,
+    changed: Box<dyn Fn()>,
     own_watcher: Cell<bool>,
     registered: Cell<bool>,
     watcher_revision: Cell<u64>,
@@ -99,12 +99,12 @@ fn address_parts(address: &str) -> (&str, &str) {
 }
 
 impl Tray {
-    pub fn new() -> Result<Self, glib::Error> {
+    pub fn new(changed: impl Fn() + 'static) -> Result<Self, glib::Error> {
         let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
         let inner = Rc::new(Inner {
             bus: bus.clone(),
             items: RefCell::new(BTreeMap::new()),
-            revision: Cell::new(0),
+            changed: Box::new(changed),
             own_watcher: Cell::new(false),
             registered: Cell::new(false),
             watcher_revision: Cell::new(0),
@@ -219,7 +219,7 @@ impl Tray {
                         .collect();
                     for address in addresses {
                         state.items.borrow_mut().remove(&address);
-                        state.revision.set(state.revision.get().wrapping_add(1));
+                        (state.changed)();
                         if state.own_watcher.get() {
                             let _ = state.bus.emit_signal(
                                 None,
@@ -250,7 +250,7 @@ impl Tray {
                     }
                     if event.signal_name == "StatusNotifierItemUnregistered" {
                         state.items.borrow_mut().remove(&address);
-                        state.revision.set(state.revision.get().wrapping_add(1));
+                        (state.changed)();
                     }
                 }
             },
@@ -261,10 +261,6 @@ impl Tray {
             _registration: registration,
             _subscriptions: vec![owners, watcher],
         })
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.inner.revision.get()
     }
 
     pub fn refresh(&self) {
@@ -445,7 +441,7 @@ fn add_item(state: &Rc<Inner>, address: &str) {
             dirty: false,
         },
     );
-    state.revision.set(state.revision.get().wrapping_add(1));
+    (state.changed)();
     refresh_item(state, address.into());
 }
 
@@ -486,9 +482,7 @@ fn refresh_item(state: &Rc<Inner>, address: String) {
                 && item.current.props != props
             {
                 item.current.props = props;
-                state_copy
-                    .revision
-                    .set(state_copy.revision.get().wrapping_add(1));
+                (state_copy.changed)();
             }
             if std::mem::take(&mut item.dirty) {
                 drop(items);
@@ -543,9 +537,7 @@ fn sync_external_host(state: &Rc<Inner>) {
                 let count = items.len();
                 items.retain(|address, _| addresses.contains(address));
                 if items.len() != count {
-                    state_copy
-                        .revision
-                        .set(state_copy.revision.get().wrapping_add(1));
+                    (state_copy.changed)();
                 }
                 drop(items);
                 for address in addresses {

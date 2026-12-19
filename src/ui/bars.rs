@@ -105,7 +105,7 @@ impl Bars {
         let workspaces = gtk::Box::new(gtk::Orientation::Vertical, 6);
         workspaces.set_halign(gtk::Align::Center);
         workspaces.set_valign(gtk::Align::Center);
-        let workspace_indicator = WorkspaceIndicator::new(&workspaces);
+        let workspace_indicator = Rc::new(WorkspaceIndicator::new(&workspaces));
         let workspace_scroll = gtk::ScrolledWindow::new();
         workspace_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
         workspace_scroll.set_child(Some(&workspace_indicator.overlay));
@@ -343,11 +343,22 @@ impl Bars {
             self.set_weather(frame.weather);
             self.panel_dirty = true;
         }
-        if refresh_icons || last.is_none_or(|old| old.model != next.model) {
+        let model_changed = refresh_icons || last.is_none_or(|old| old.model != next.model);
+        if model_changed {
             self.update_model(name, frame.state, frame.icons);
         }
         self.panel_dirty |=
             !was_shown && self.shown || last.is_none_or(|old| old.layout != next.layout);
         self.layout(name, frame.config, size, frame.debug, frame.state.connected);
+        if self.shown
+            && (!was_shown
+                || model_changed
+                || last.is_none_or(|old| old.layout != next.layout || old.theme != next.theme))
+        {
+            self.workspace_indicator.update(
+                self.active_workspace
+                    .and_then(|id| self.workspace_buttons.get(id)),
+            );
+        }
     }
 }

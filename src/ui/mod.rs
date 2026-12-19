@@ -23,17 +23,19 @@ use astal_shell::{
     weather::WeatherDisplay,
 };
 use buttons::Buttons;
+use futures_channel::mpsc::unbounded;
+use futures_util::{StreamExt, stream::select_all};
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use osd::Osd;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::BTreeMap,
     rc::Rc,
     sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use updates::{LiveConfig, SystemData};
+use updates::{Event, LiveConfig, OsdEvents, SystemData};
 
 struct Bars {
     monitor: gdk::Monitor,
@@ -43,7 +45,7 @@ struct Bars {
     bottom: gtk::ApplicationWindow,
     bottom_content: gtk::ScrolledWindow,
     workspaces: gtk::Box,
-    workspace_indicator: WorkspaceIndicator,
+    workspace_indicator: Rc<WorkspaceIndicator>,
     workspace_buttons: Buttons,
     active_workspace: Option<u64>,
     dock: gtk::Box,
@@ -161,7 +163,13 @@ pub fn start(app: &gtk::Application) -> bool {
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
     let (weather_settings_tx, weather_settings_rx) = mpsc::channel();
-    let mut live = match LiveConfig::start(provider, inherited_icon_theme, weather_settings_tx) {
+    let (notify, local) = unbounded();
+    let mut live = match LiveConfig::start(
+        provider,
+        inherited_icon_theme,
+        weather_settings_tx,
+        notify.clone(),
+    ) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("Configuration: {error}");
@@ -170,18 +178,18 @@ pub fn start(app: &gtk::Application) -> bool {
         }
     };
     let monitors = display.monitors();
-    let monitors_changed = Rc::new(Cell::new(true));
-    let changed = monitors_changed.clone();
-    monitors.connect_items_changed(move |_, _, _, _| changed.set(true));
+    updates::watch_monitors(&monitors, notify.clone());
     let debug = std::env::var_os("ASTAL_SHELL_DEBUG_LAYOUT").is_some();
     let model = Rc::new(RefCell::new(State::default()));
     let (ipc, refresh_outputs) = ipc::start();
-    let system = system::start();
-    let (weather_tx, weather_rx) = mpsc::channel();
-    system::start_weather(weather_tx, weather_settings_rx);
+    let (system, visibility) = system::start(weather_settings_rx);
+    let mut sampling = false;
     let (media, media_monitor) = media::start();
     let mut media_textures = media::Textures::default();
-    let tray = match Tray::new() {
+    let changed = notify.clone();
+    let tray = match Tray::new(move || {
+        let _ = changed.unbounded_send(Event::Tray);
+    }) {
         Ok(tray) => Some(tray),
         Err(error) => {
             eprintln!("Tray unavailable: {error}");
@@ -189,9 +197,10 @@ pub fn start(app: &gtk::Application) -> bool {
         }
     };
     let mut icons = AppIcons::new();
-    let icon_dirty = Rc::new(Cell::new(false));
-    let changed = icon_dirty.clone();
-    gio::AppInfoMonitor::get().connect_changed(move |_| changed.set(true));
+    let icon_monitor = gio::AppInfoMonitor::get();
+    icon_monitor.connect_changed(move |_| {
+        let _ = notify.unbounded_send(Event::Icons);
+    });
     let mut bars = BTreeMap::new();
     let mut last_tray = Instant::now();
     let mut players = Vec::new();
@@ -200,35 +209,58 @@ pub fn start(app: &gtk::Application) -> bool {
     let mut overview_since = None;
     let mut clock_second = None;
     let mut clock = String::new();
-    glib::timeout_add_local(Duration::from_millis(50), move || {
-        let _hold = &hold;
-        updates::drain_ipc(&ipc, &mut model.borrow_mut(), &mut overview_since);
-        let events = data.drain(
-            system.try_iter().chain(weather_rx.try_iter()),
-            &mut revisions,
-        );
-        live.drain(&mut revisions, &mut data);
+    let events = select_all([
+        local.boxed_local(),
+        ipc.map(Event::Ipc).boxed_local(),
+        system.map(Event::System).boxed_local(),
+        media.map(Event::Players).boxed_local(),
+    ]);
+    updates::run(events, move |batch| {
+        let _keep_alive = (&hold, &icon_monitor);
+        let mut events = OsdEvents::default();
+        let mut icon_dirty = false;
+        let mut monitors_changed = false;
+        let mut next_players = None;
+        for event in batch {
+            match event {
+                Event::Ipc(message) => updates::apply_ipc(
+                    message,
+                    &mut model.borrow_mut(),
+                    &mut overview_since,
+                    &refresh_outputs,
+                ),
+                Event::System(update) => data.apply(update, &mut revisions, &mut events),
+                Event::Config(result) => live.apply(*result, &mut revisions, &mut data),
+                Event::Icons => icon_dirty = true,
+                Event::Monitors => monitors_changed = true,
+                Event::Players(next) => next_players = Some(next),
+                Event::Tray => revisions.tray = revisions.tray.wrapping_add(1),
+            }
+        }
         let config = &live.current;
-        if icon_dirty.replace(false) {
+        if icon_dirty {
             icons.refresh();
             revisions.icons = revisions.icons.wrapping_add(1);
         }
-        if (monitors_changed.replace(false) || bars.len() != monitors.n_items() as usize)
-            && bars::reconcile(&app, &monitors, &model, &mut bars)
-        {
+        if monitors_changed && bars::reconcile(&app, &monitors, &model, &mut bars) {
             let _ = refresh_outputs.send(());
         }
-        if let Some(next) = media.try_iter().last() {
+        if let Some(next) = next_players {
             players = next;
             revisions.media = revisions.media.wrapping_add(1);
             media_textures.retain(&players);
         }
+        let now = Instant::now();
+        let mut deadline = debug.then(|| now + Duration::from_millis(50));
+        let mut schedule =
+            |time| deadline = Some(deadline.map_or(time, |current| current.min(time)));
         if let Some(tray) = &tray {
-            if last_tray.elapsed() >= Duration::from_secs(30) {
+            let interval = Duration::from_secs(30);
+            if now >= last_tray + interval {
                 tray.refresh();
-                last_tray = Instant::now();
+                last_tray = now;
             }
-            revisions.tray = tray.revision();
+            schedule(last_tray + interval);
         }
         let state = model.borrow();
         revisions.model = state.revision;
@@ -241,23 +273,29 @@ pub fn start(app: &gtk::Application) -> bool {
         } else {
             None
         };
-        let shown = state.connected
-            && state.overview_open
-            && overview_since.is_some_and(|since| {
-                since.elapsed() >= Duration::from_millis(config.settings.reveal_delay_ms)
-            });
+        let open = state.connected && state.overview_open;
+        if sampling != open {
+            sampling = open;
+            let _ = visibility.send(open);
+        }
+        let reveal_at = overview_since
+            .map(|since| since + Duration::from_millis(config.settings.reveal_delay_ms));
+        let shown = open && reveal_at.is_some_and(|time| now >= time);
+        if open && let Some(time) = reveal_at.filter(|time| *time > now) {
+            schedule(time);
+        }
         if shown {
-            let second = SystemTime::now()
+            let time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|time| time.as_secs());
-            if clock_second != second || clock.is_empty() {
+                .unwrap_or_default();
+            schedule(now + Duration::from_nanos(1_000_000_000 - u64::from(time.subsec_nanos())));
+            if clock_second != Some(time.as_secs()) || clock.is_empty() {
                 clock = glib::DateTime::now_local()
                     .ok()
                     .and_then(|date| date.format("%a %d %b\n%H:%M:%S").ok())
                     .unwrap_or_default()
                     .to_string();
-                clock_second = second;
+                clock_second = Some(time.as_secs());
             }
         }
         let frame = Frame {
@@ -284,10 +322,13 @@ pub fn start(app: &gtk::Application) -> bool {
         let mut scale = 1;
         for (name, bar) in &mut bars {
             bar.render_frame(name, &frame, &mut media_textures);
+            if let Some(time) = bar.osd_deadline() {
+                schedule(time);
+            }
             scale = scale.max(bar.last_geometry.2);
         }
         media_monitor.set_size(scale.clamp(1, 8) * 36);
-        glib::ControlFlow::Continue
+        deadline
     });
     true
 }

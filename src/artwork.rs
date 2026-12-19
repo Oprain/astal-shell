@@ -18,6 +18,7 @@ const MAX_PIXELS: i64 = 4096 * 4096;
 const MAX_ENTRIES: usize = 64;
 const MAX_DISK_FILES: usize = 256;
 const MAX_DISK_BYTES: u64 = 32 * 1024 * 1024;
+const PRUNE_BATCH: usize = 16;
 
 struct Entry {
     path: Option<PathBuf>,
@@ -117,11 +118,16 @@ fn fetch(uri: &str, destination: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn prepare(job: &Job) -> Option<PathBuf> {
+enum Thumbnail {
+    Cached,
+    Written(u64),
+}
+
+fn prepare(job: &Job) -> Option<Thumbnail> {
     if image_size(&job.destination) == Some((job.side, job.side))
         && Pixbuf::from_file(&job.destination).is_ok()
     {
-        return Some(job.destination.clone());
+        return Some(Thumbnail::Cached);
     }
     fs::create_dir_all(job.destination.parent()?).ok()?;
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -143,14 +149,31 @@ fn prepare(job: &Job) -> Option<PathBuf> {
         }
         let image = thumbnail(source, job.side)?;
         image.savev(&temporary, "png", &[]).ok()?;
+        let bytes = fs::metadata(&temporary).ok()?.len();
         fs::rename(&temporary, &job.destination).ok()?;
-        Some(job.destination.clone())
+        Some(Thumbnail::Written(bytes))
     })();
     let _ = fs::remove_file(temporary);
     result
 }
 
-fn prune(directory: &Path) {
+#[derive(Default)]
+struct DiskUsage {
+    files: usize,
+    bytes: u64,
+    writes: usize,
+}
+
+impl DiskUsage {
+    fn record(&mut self, bytes: u64) -> bool {
+        self.writes += 1;
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.writes >= PRUNE_BATCH || self.files > MAX_DISK_FILES || self.bytes > MAX_DISK_BYTES
+    }
+}
+
+fn prune(directory: &Path) -> DiskUsage {
     let mut files: Vec<_> = fs::read_dir(directory)
         .into_iter()
         .flatten()
@@ -170,14 +193,27 @@ fn prune(directory: &Path) {
                 .then(|| (metadata.modified().ok(), metadata.len(), path))
         })
         .collect();
-    files.sort_by_key(|file| std::cmp::Reverse(file.0));
-    let mut bytes = 0;
-    for (index, (_, size, path)) in files.into_iter().enumerate() {
-        bytes += size;
-        if index >= MAX_DISK_FILES || bytes > MAX_DISK_BYTES {
-            let _ = fs::remove_file(path);
+    let mut usage = DiskUsage {
+        files: files.len(),
+        bytes: files
+            .iter()
+            .fold(0_u64, |total, file| total.saturating_add(file.1)),
+        writes: 0,
+    };
+    if usage.files <= MAX_DISK_FILES && usage.bytes <= MAX_DISK_BYTES {
+        return usage;
+    }
+    files.sort_by_key(|file| file.0);
+    for (_, size, path) in files {
+        if usage.files <= MAX_DISK_FILES - PRUNE_BATCH && usage.bytes <= MAX_DISK_BYTES * 15 / 16 {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            usage.files -= 1;
+            usage.bytes -= size;
         }
     }
+    usage
 }
 
 impl ArtworkCache {
@@ -193,15 +229,18 @@ impl ArtworkCache {
         let (results, completed) = mpsc::sync_channel(4);
         let cache_directory = directory.clone();
         thread::spawn(move || {
-            prune(&cache_directory);
+            let mut usage = prune(&cache_directory);
             for job in incoming {
                 if !job.active.load(Ordering::Relaxed) {
                     continue;
                 }
-                let result = prepare(&job);
-                if result.is_some() {
-                    prune(&cache_directory);
+                let thumbnail = prepare(&job);
+                if let Some(Thumbnail::Written(bytes)) = thumbnail
+                    && usage.record(bytes)
+                {
+                    usage = prune(&cache_directory);
                 }
+                let result = thumbnail.map(|_| job.destination.clone());
                 if results.send((job, result)).is_err() {
                     return;
                 }

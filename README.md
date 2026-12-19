@@ -60,7 +60,7 @@ Margins follow Niri's overview zoom, workspace gap, output logical dimensions, a
 
 The Niri KDL parser supports v1/v2 syntax, comments, includes, relative include paths, and `~/` paths. Once a second the shell checks file metadata for the JSON files, KDL root and its includes. It reloads configuration on change, including newly created optional includes and Home Manager symlink replacements. Malformed updates retain the previous valid configuration and log the error. Relative includes keep their original configuration directory when the root file is a Nix store symlink.
 
-The shell keeps tracking monitor geometry and OSD timeouts while the overview is closed. It defers panel updates and widget measurements until the overview reopens. During resolution or scale changes, surfaces hide while a fresh output snapshot is requested, then reappear with the new margins. Panel fitting uses the space between the rounded margins on fractional-scale outputs.
+GTK wakes for incoming events and scheduled work such as the reveal delay, visible clock ticks and OSD timeouts. The shell keeps tracking monitor geometry while the overview is closed and defers panel updates and widget measurements until it reopens. During resolution or scale changes, surfaces hide while a fresh output snapshot is requested, then reappear with the new margins. Panel fitting uses the space between the rounded margins on fractional-scale outputs.
 
 With a `programs.niri.settings` module available, the Home Manager module adds:
 
@@ -104,7 +104,7 @@ Left-clicking a tray icon activates the application when it sets `ItemIsMenu` to
 
 Battery tooltips include charging/discharging time estimates, health, energy, power, voltage, temperature and device details when available. Multiple batteries use energy-weighted aggregation, with charge-based sysfs data supported. Nighttime weather shows the approximate lunar phase and retains the weather description. The bottom dock supports focus/center, double-click maximize, right-click or long-press close, and wheel focus cycling on that output. Volume and brightness OSDs appear on the focused output, with a resettable timeout and clamped progress; amplified volume retains its percentage label.
 
-Workspace and dock buttons retain their identity when focus, urgency or titles change, so double-click gestures survive a focus refresh. Dock and workspace actions share a queue so each focus and column operation finishes before the next group starts. Wheel cycling follows the output's active window even when overview has no ordinary window keyboard focus. IPC disconnection hides the bars and active OSDs. Reconnection restores the current state.
+Workspace and dock buttons retain their identity when focus, urgency or titles change, so double-click gestures survive a focus refresh. Dock and workspace actions share a queue so each focus and column operation finishes before the next group starts. The dock combines wheel steps over 12 ms and tracks the requested window while Niri confirms focus. Cycling follows the active workspace on that output, including when the overview has no ordinary window keyboard focus. IPC disconnection hides the bars and active OSDs. Reconnection restores the current state.
 
 Configuration is read from `$XDG_CONFIG_HOME/astal-shell`, falling back to `~/.config/astal-shell`. Files are never created or overwritten by the application, so Nix store symlinks remain read-only:
 
@@ -126,9 +126,11 @@ services.astal-shell.quickSettings = [
 
 Command arrays are recommended. Command strings respect shell quoting but do not perform expansion or run through a shell. To intentionally use shell syntax, pass `[ "bash" "-lc" "your command" ]`. Confirmed actions run only after the dialog's Confirm button is pressed.
 
-Weather uses HTTPS IP geolocation and Open-Meteo unless coordinates are configured. Disable it with `services.astal-shell.weather.enable = false`. The shell refreshes weather every five minutes and when weather settings change. Launching calendar/weather/system-monitor apps requires those apps in the user's environment. NVIDIA statistics use the system driver's `nvidia-smi`. Unsupported hardware is omitted.
+Weather uses HTTPS IP geolocation and Open-Meteo unless coordinates are configured. Disable it with `services.astal-shell.weather.enable = false`. The shell refreshes weather every five minutes and when weather settings change. Launching calendar/weather/system-monitor apps requires those apps in the user's environment. Opening the overview starts memory, disk, battery and NVIDIA sampling during the reveal delay. Closing it stops new queries, including `nvidia-smi`, while CPU and network counters keep their baselines. Unsupported hardware is omitted.
 
-Volume updates use `pw-dump --monitor` from PipeWire to trigger `wpctl get-volume` from WirePlumber. The shell checks the level every 15 seconds as a fallback and polls every 400 ms while the monitor is unavailable. The Nix package includes both commands. Brightness comes from Linux backlight sysfs. Media players and tray items update through D-Bus signals, with periodic refreshes every 15 and 30 seconds respectively.
+Volume updates use `pw-dump --monitor` from PipeWire to trigger `wpctl get-volume` from WirePlumber. The shell checks the level every 15 seconds as a fallback and polls every 400 ms while the monitor is unavailable. The Nix package includes both commands. The shell keeps the backlight sysfs file open and listens for changes, with timed reads for drivers that omit notifications. It rediscovers the device on read failure and periodically checks for hardware changes.
+
+MPRIS signals refresh only the affected players. The shell reconciles the full player list every 15 seconds and refreshes tray items every 30 seconds. Thumbnail cache hits skip disk cleanup. The worker checks the cache at startup, after 16 writes or when a write exceeds 256 files or 32 MiB. It removes old thumbnails in batches to leave space for new covers.
 
 ## Verify
 

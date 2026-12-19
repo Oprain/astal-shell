@@ -1,4 +1,5 @@
 use crate::model::Output;
+use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -8,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         OnceLock,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
     time::Duration,
@@ -95,8 +96,8 @@ fn event_stream_at(path: &std::path::Path, timeout: Duration) -> io::Result<BufR
     Ok(reader)
 }
 
-pub fn start() -> (Receiver<Message>, Sender<()>) {
-    let (tx, rx) = mpsc::channel();
+pub fn start() -> (UnboundedReceiver<Message>, Sender<()>) {
+    let (tx, rx) = unbounded();
     let (refresh_tx, refresh_rx) = mpsc::channel();
     let event_tx = tx.clone();
     thread::spawn(move || {
@@ -106,7 +107,7 @@ pub fn start() -> (Receiver<Message>, Sender<()>) {
             let result = (|| -> io::Result<()> {
                 let mut reader = event_stream_at(&socket_path()?, Duration::from_secs(2))?;
                 let mut line = String::new();
-                if event_tx.send(Message::Connection(true)).is_err() {
+                if event_tx.unbounded_send(Message::Connection(true)).is_err() {
                     return Ok(());
                 }
                 delay = 250;
@@ -118,7 +119,7 @@ pub fn start() -> (Receiver<Message>, Sender<()>) {
                     }
                     match serde_json::from_str(&line) {
                         Ok(event) => {
-                            if event_tx.send(Message::Event(event)).is_err() {
+                            if event_tx.unbounded_send(Message::Event(event)).is_err() {
                                 return Ok(());
                             }
                         }
@@ -135,7 +136,7 @@ pub fn start() -> (Receiver<Message>, Sender<()>) {
             } else {
                 return;
             }
-            if event_tx.send(Message::Connection(false)).is_err() {
+            if event_tx.unbounded_send(Message::Connection(false)).is_err() {
                 return;
             }
             thread::sleep(Duration::from_millis(delay));
@@ -143,14 +144,20 @@ pub fn start() -> (Receiver<Message>, Sender<()>) {
         }
     });
     thread::spawn(move || {
+        let mut previous = None;
+        let mut requested = true;
         loop {
             if let Ok(mut response) = request(&json!("Outputs"))
                 && let Some(outputs) = response.get_mut("Outputs")
             {
-                match serde_json::from_value(outputs.take()) {
+                match serde_json::from_value::<BTreeMap<String, Output>>(outputs.take()) {
                     Ok(outputs) => {
-                        if tx.send(Message::Outputs(outputs)).is_err() {
-                            return;
+                        if requested || previous.as_ref() != Some(&outputs) {
+                            previous = Some(outputs.clone());
+                            if tx.unbounded_send(Message::Outputs(outputs)).is_err() {
+                                return;
+                            }
+                            requested = false;
                         }
                     }
                     Err(e) => eprintln!("Invalid Niri outputs: {e}"),
@@ -158,7 +165,11 @@ pub fn start() -> (Receiver<Message>, Sender<()>) {
             }
             match refresh_rx.recv_timeout(Duration::from_secs(2)) {
                 Err(RecvTimeoutError::Disconnected) => return,
-                _ => while refresh_rx.try_recv().is_ok() {},
+                Ok(()) => {
+                    requested = true;
+                    while refresh_rx.try_recv().is_ok() {}
+                }
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     });

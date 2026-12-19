@@ -1,15 +1,16 @@
 use crate::artwork::ArtworkCache;
+use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use glib::variant::ToVariant;
 use gtk::{gdk, gio, glib, graphene, prelude::*};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI32, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -17,6 +18,7 @@ use std::{
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const PREFIX: &str = "org.mpris.MediaPlayer2.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
@@ -45,11 +47,21 @@ impl Monitor {
     }
 }
 
-fn subscribe(notify: &SyncSender<()>) -> Vec<gio::SignalSubscription> {
+#[derive(Default)]
+struct Changes {
+    owners: HashMap<String, String>,
+    senders: HashSet<String>,
+}
+
+fn subscribe(
+    notify: &SyncSender<()>,
+    changes: &Arc<Mutex<Changes>>,
+) -> Vec<gio::SignalSubscription> {
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
         return Vec::new();
     };
     let names = notify.clone();
+    let pending = changes.clone();
     let owners = bus.subscribe_to_signal(
         Some("org.freedesktop.DBus"),
         Some("org.freedesktop.DBus"),
@@ -58,17 +70,16 @@ fn subscribe(notify: &SyncSender<()>) -> Vec<gio::SignalSubscription> {
         None,
         gio::DBusSignalFlags::NONE,
         move |signal| {
-            if signal
-                .parameters
-                .child_value(0)
-                .str()
-                .is_some_and(|name| name.starts_with("org.mpris.MediaPlayer2."))
+            if let Some((name, _, owner)) = signal.parameters.get::<(String, String, String)>()
+                && name.starts_with(PREFIX)
             {
+                pending.lock().unwrap().owners.insert(name, owner);
                 let _ = names.try_send(());
             }
         },
     );
     let changed = notify.clone();
+    let pending = changes.clone();
     let properties = bus.subscribe_to_signal(
         None,
         Some("org.freedesktop.DBus.Properties"),
@@ -94,6 +105,11 @@ fn subscribe(notify: &SyncSender<()>) -> Vec<gio::SignalSubscription> {
                     )
                 })
             {
+                pending
+                    .lock()
+                    .unwrap()
+                    .senders
+                    .insert(signal.sender_name.to_owned());
                 let _ = changed.try_send(());
             }
         },
@@ -101,8 +117,7 @@ fn subscribe(notify: &SyncSender<()>) -> Vec<gio::SignalSubscription> {
     vec![owners, properties]
 }
 
-fn read_players() -> Option<Vec<Player>> {
-    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+fn player_names(bus: &gio::DBusConnection) -> Option<HashSet<String>> {
     let (names,) = bus
         .call_sync(
             Some("org.freedesktop.DBus"),
@@ -117,19 +132,83 @@ fn read_players() -> Option<Vec<Player>> {
         )
         .ok()?
         .get::<(Vec<String>,)>()?;
-    let mut players: Vec<_> = names
-        .into_iter()
-        .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
-        .filter_map(|name| read_player(&bus, name))
-        .collect();
-    players.sort_by(|a, b| b.playing.cmp(&a.playing).then(a.bus_name.cmp(&b.bus_name)));
-    Some(players)
+    Some(
+        names
+            .into_iter()
+            .filter(|name| name.starts_with(PREFIX))
+            .collect(),
+    )
 }
 
-pub fn start() -> (Receiver<Vec<Player>>, Monitor) {
-    let (tx, rx) = mpsc::channel();
+#[derive(Default)]
+struct PlayerSet {
+    owners: HashMap<String, String>,
+    players: Vec<Player>,
+}
+
+impl PlayerSet {
+    fn affected(&mut self, changes: Changes) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for (name, owner) in changes.owners {
+            self.players.retain(|player| player.bus_name != name);
+            if owner.is_empty() {
+                self.owners.remove(&name);
+            } else {
+                self.owners.insert(name.clone(), owner);
+                names.insert(name);
+            }
+        }
+        for (name, owner) in &self.owners {
+            if changes.senders.contains(owner) {
+                names.insert(name.clone());
+            }
+        }
+        names
+    }
+
+    fn refresh(&mut self, changes: Changes, full: bool) -> bool {
+        if !full && changes.owners.is_empty() && changes.senders.is_empty() {
+            return true;
+        }
+        let mut names = self.affected(changes);
+        if !full && names.is_empty() {
+            return true;
+        }
+        let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+            return false;
+        };
+        if full {
+            let Some(snapshot) = player_names(&bus) else {
+                return false;
+            };
+            names = snapshot;
+            self.owners.retain(|name, _| names.contains(name));
+            self.players.clear();
+        } else {
+            self.players
+                .retain(|player| !names.contains(&player.bus_name));
+        }
+        for name in names {
+            if let Some((owner, player)) = read_player(&bus, &name) {
+                self.owners.insert(name, owner);
+                self.players.extend(player);
+            }
+        }
+        self.players.sort_by(|left, right| {
+            right
+                .playing
+                .cmp(&left.playing)
+                .then(left.bus_name.cmp(&right.bus_name))
+        });
+        true
+    }
+}
+
+pub fn start() -> (UnboundedReceiver<Vec<Player>>, Monitor) {
+    let (tx, rx) = unbounded();
     let (notify, events) = mpsc::sync_channel(1);
-    let subscriptions = subscribe(&notify);
+    let changes = Arc::new(Mutex::new(Changes::default()));
+    let subscriptions = subscribe(&notify, &changes);
     let refresh = Duration::from_secs(if subscriptions.is_empty() { 2 } else { 15 });
     let size = Arc::new(AtomicI32::new(36));
     let monitor = Monitor {
@@ -139,27 +218,27 @@ pub fn start() -> (Receiver<Vec<Player>>, Monitor) {
     };
     thread::spawn(move || {
         let mut previous = Vec::new();
-        let mut players = Vec::new();
+        let mut sources = PlayerSet::default();
         let mut artwork = ArtworkCache::new();
         let mut next_refresh = Instant::now();
         loop {
-            if Instant::now() >= next_refresh {
-                if let Some(snapshot) = read_players() {
-                    players = snapshot;
-                    next_refresh = Instant::now() + refresh;
-                } else {
-                    next_refresh = Instant::now() + Duration::from_secs(2);
-                }
+            let pending = std::mem::take(&mut *changes.lock().unwrap());
+            let full = Instant::now() >= next_refresh;
+            if !sources.refresh(pending, full) {
+                next_refresh = Instant::now() + Duration::from_secs(2);
+            } else if full {
+                next_refresh = Instant::now() + refresh;
             }
+            let players = &mut sources.players;
             artwork.begin_update();
             let side = size.load(Ordering::Relaxed);
-            for player in &mut players {
+            for player in players.iter_mut() {
                 player.cover = artwork.resolve(&player.artwork, side);
             }
             artwork.end_update();
-            if players != previous {
-                previous.clone_from(&players);
-                if tx.send(players.clone()).is_err() {
+            if *players != previous {
+                previous.clone_from(players);
+                if tx.unbounded_send(players.clone()).is_err() {
                     return;
                 }
             }
@@ -173,7 +252,6 @@ pub fn start() -> (Receiver<Vec<Player>>, Monitor) {
                 Ok(()) => {
                     thread::sleep(Duration::from_millis(30));
                     let _ = events.try_recv();
-                    next_refresh = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -183,22 +261,27 @@ pub fn start() -> (Receiver<Vec<Player>>, Monitor) {
     (rx, monitor)
 }
 
-fn read_player(bus: &gio::DBusConnection, name: String) -> Option<Player> {
-    let reply = bus
-        .call_sync(
-            Some(&name),
-            PATH,
-            "org.freedesktop.DBus.Properties",
-            "GetAll",
-            Some(&(PLAYER,).to_variant()),
-            None,
-            gio::DBusCallFlags::NONE,
+fn read_player(bus: &gio::DBusConnection, name: &str) -> Option<(String, Option<Player>)> {
+    let request = gio::DBusMessage::new_method_call(
+        Some(name),
+        PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+    );
+    request.set_body(&(PLAYER,).to_variant());
+    let (reply, _) = bus
+        .send_message_with_reply_sync(
+            &request,
+            gio::DBusSendMessageFlags::NONE,
             700,
             gio::Cancellable::NONE,
         )
         .ok()?;
-    let (props,) = reply.get::<(HashMap<String, glib::Variant>,)>()?;
-    player_from_properties(name, &props)
+    let (props,) = reply.body()?.get::<(HashMap<String, glib::Variant>,)>()?;
+    Some((
+        reply.sender()?.to_string(),
+        player_from_properties(name.to_owned(), &props),
+    ))
 }
 
 fn player_from_properties(name: String, props: &HashMap<String, glib::Variant>) -> Option<Player> {
@@ -315,7 +398,7 @@ struct Row {
     artist: gtk::Label,
     title: gtk::Label,
     method: Rc<Cell<Option<&'static str>>>,
-    cover: Option<PathBuf>,
+    last: Option<Player>,
 }
 
 fn skip_button(player: &Player, method: &'static str, name: &str, icon: &str) -> gtk::Button {
@@ -408,16 +491,25 @@ impl Row {
             artist,
             title: label,
             method,
-            cover: None,
+            last: None,
         }
     }
 
     fn update(&mut self, player: &Player, textures: &mut Textures) {
-        if self.cover != player.cover || self.image.paintable().is_none() {
+        let missing = player.cover.is_some() && self.image.paintable().is_none();
+        if !missing && self.last.as_ref() == Some(player) {
+            return;
+        }
+        if missing
+            || self
+                .last
+                .as_ref()
+                .is_none_or(|last| last.cover != player.cover)
+        {
             let paintable = player.cover.as_ref().and_then(|path| textures.get(path));
             self.image.set_paintable(paintable.as_ref());
-            self.cover = player.cover.clone();
         }
+        self.last = Some(player.clone());
         self.method.set(player.toggle_method);
         let (icon, label) = if player.playing {
             ("media-playback-pause-symbolic", "Pause")
@@ -461,7 +553,9 @@ impl View {
                 row
             });
             row.update(player, textures);
-            container.reorder_child_after(&row.row, previous.as_ref());
+            if row.row.prev_sibling() != previous {
+                container.reorder_child_after(&row.row, previous.as_ref());
+            }
             previous = Some(row.row.clone().upcast());
         }
     }
@@ -470,6 +564,26 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_updates_follow_owners_across_restarts_and_exits() {
+        let mut sources = PlayerSet::default();
+        let first = format!("{PREFIX}first");
+        let second = format!("{PREFIX}second");
+        sources.owners.insert(first.clone(), ":1.1".into());
+        sources.owners.insert(second.clone(), ":1.2".into());
+        let mut changes = Changes::default();
+        changes.senders.insert(":1.1".into());
+        assert_eq!(sources.affected(changes), HashSet::from([first.clone()]));
+        let changes = Changes {
+            owners: HashMap::from([(first.clone(), ":1.3".into()), (second, String::new())]),
+            senders: HashSet::from([":1.2".into(), ":1.3".into()]),
+        };
+        assert_eq!(sources.affected(changes), HashSet::from([first]));
+        let mut stale = Changes::default();
+        stale.senders.insert(":1.1".into());
+        assert!(sources.affected(stale).is_empty());
+    }
 
     #[test]
     fn controls_follow_playback_state_and_mpris_capabilities() {

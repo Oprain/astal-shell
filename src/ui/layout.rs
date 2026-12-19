@@ -111,10 +111,6 @@ impl Bars {
         self.bottom
             .set_visible(self.shown && placement.bottom_visible);
         self.left.set_visible(self.shown && placement.left_visible);
-        self.workspace_indicator.update(
-            self.active_workspace
-                .and_then(|id| self.workspace_buttons.get(id)),
-        );
         if debug {
             self.log_layout(output, config, connected, &placement, size);
         }
