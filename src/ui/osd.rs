@@ -52,15 +52,7 @@ impl Osd {
     }
 
     fn show_volume(&mut self, volume: &Volume) {
-        let icon = if volume.muted {
-            "audio-volume-muted-symbolic"
-        } else if volume.level < 0.33 {
-            "audio-volume-low-symbolic"
-        } else if volume.level < 0.66 {
-            "audio-volume-medium-symbolic"
-        } else {
-            "audio-volume-high-symbolic"
-        };
+        let icon = astal_shell::system::volume_icon_name(volume);
         self.show(volume.level, icon);
         if volume.muted {
             self.label

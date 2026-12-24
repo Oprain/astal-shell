@@ -7,6 +7,7 @@ mod layout;
 mod notifications;
 mod osd;
 mod updates;
+mod volume;
 
 use crate::{
     icons::AppIcons,
@@ -63,6 +64,7 @@ struct Bars {
     tray: gtk::Box,
     tray_view: tray::View,
     actions: gtk::Box,
+    volume_control: volume::VolumeControl,
     notification_view: notifications::View,
     volume: Osd,
     brightness: Osd,
@@ -85,6 +87,7 @@ struct Revisions {
     notifications: u64,
     tray: u64,
     metrics: u64,
+    volume: u64,
     weather: u64,
     model: u64,
 }
@@ -96,6 +99,7 @@ struct Frame<'a> {
     tray: Option<&'a Tray>,
     players: &'a [media::Player],
     weather: Option<&'a WeatherDisplay>,
+    volume: Option<&'a system::Volume>,
     volume_event: Option<&'a system::Volume>,
     brightness_event: Option<f64>,
     metrics: &'a Metrics,
@@ -386,6 +390,7 @@ pub fn start(app: &gtk::Application) -> bool {
                 .weather
                 .as_ref()
                 .filter(|_| config.settings.weather.enable),
+            volume: data.volume(),
             volume_event: events.volume.as_ref(),
             brightness_event: events.brightness,
             metrics: &data.metrics,

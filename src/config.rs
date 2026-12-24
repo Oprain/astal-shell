@@ -389,6 +389,10 @@ impl Config {
              .notification-center {{ background: {bg}; border: 1px solid {border}; border-radius: {large_radius}; padding: {large_space}; }}
              .notification-center-header {{ font-weight: {bold}; }}
              .notification-empty {{ color: {secondary_fg}; font-size: {small}; }}
+             .volume-control {{ font-size: {small}; padding: 2px {small_space}; border-radius: {medium_radius}; }}
+             .volume-control.muted {{ color: {secondary_fg}; opacity: {low}; }}
+             .volume-popover {{ padding: {medium_space}; }}
+             .volume-scale {{ min-width: 160px; }}
              progressbar trough {{ min-width: 6px; min-height: 4px; }}
              progressbar progress {{ background: {success}; }}",
             fg = value(&["text", "primary"], "@theme_fg_color"),
@@ -698,6 +702,9 @@ mod tests {
             ".notification-center",
             ".notification-center-header",
             ".notification-empty",
+            ".volume-control",
+            ".volume-popover",
+            ".volume-scale",
         ] {
             assert!(css.contains(class), "{class}");
         }

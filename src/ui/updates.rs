@@ -225,6 +225,10 @@ pub(super) struct OsdEvents {
 }
 
 impl SystemData {
+    pub fn volume(&self) -> Option<&Volume> {
+        self.last_volume.as_ref()
+    }
+
     pub fn apply(&mut self, update: Update, revisions: &mut Revisions, events: &mut OsdEvents) {
         match update {
             Update::Metrics(next) => {
@@ -236,6 +240,7 @@ impl SystemData {
                     events.volume = Some(next.clone());
                 }
                 self.last_volume = Some(next);
+                revisions.volume = revisions.volume.wrapping_add(1);
             }
             Update::Brightness(next) => {
                 if self.last_brightness.replace(next).is_some() {

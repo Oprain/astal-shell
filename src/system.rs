@@ -328,6 +328,68 @@ pub fn parse_volume(text: &str) -> Option<Volume> {
     })
 }
 
+pub fn volume_icon_name(volume: &Volume) -> &'static str {
+    if volume.muted || volume.level <= 0.001 {
+        "audio-volume-muted-symbolic"
+    } else if volume.level < 0.33 {
+        "audio-volume-low-symbolic"
+    } else if volume.level < 0.66 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }
+}
+
+pub fn volume_set_args(fraction: f64) -> Vec<String> {
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0., 1.5)
+    } else {
+        0.
+    };
+    vec![
+        "wpctl".into(),
+        "set-volume".into(),
+        "-l".into(),
+        "1.5".into(),
+        "@DEFAULT_AUDIO_SINK@".into(),
+        format!("{clamped:.2}"),
+    ]
+}
+
+pub fn volume_step_args(delta_percent: i32) -> Vec<String> {
+    let amount = delta_percent.unsigned_abs().clamp(1, 100);
+    let sign = if delta_percent >= 0 { "+" } else { "-" };
+    vec![
+        "wpctl".into(),
+        "set-volume".into(),
+        "-l".into(),
+        "1.5".into(),
+        "@DEFAULT_AUDIO_SINK@".into(),
+        format!("{amount}%{sign}"),
+    ]
+}
+
+pub fn volume_toggle_mute_args() -> Vec<String> {
+    vec![
+        "wpctl".into(),
+        "set-mute".into(),
+        "@DEFAULT_AUDIO_SINK@".into(),
+        "toggle".into(),
+    ]
+}
+
+pub fn set_volume(fraction: f64) {
+    execute(volume_set_args(fraction));
+}
+
+pub fn step_volume(delta_percent: i32) {
+    execute(volume_step_args(delta_percent));
+}
+
+pub fn toggle_mute() {
+    execute(volume_toggle_mute_args());
+}
+
 fn affects_volume(change: &Value) -> bool {
     change["info"]["props"]["media.class"]
         .as_str()
@@ -636,6 +698,82 @@ mod tests {
         );
         assert!(parse_volume("Volume: NaN").is_none());
         assert!(parse_volume("no sink").is_none());
+        assert_eq!(
+            volume_icon_name(&Volume {
+                level: 0.5,
+                muted: true
+            }),
+            "audio-volume-muted-symbolic"
+        );
+        assert_eq!(
+            volume_icon_name(&Volume {
+                level: 0.2,
+                muted: false
+            }),
+            "audio-volume-low-symbolic"
+        );
+        assert_eq!(
+            volume_icon_name(&Volume {
+                level: 0.5,
+                muted: false
+            }),
+            "audio-volume-medium-symbolic"
+        );
+        assert_eq!(
+            volume_icon_name(&Volume {
+                level: 0.9,
+                muted: false
+            }),
+            "audio-volume-high-symbolic"
+        );
+        assert_eq!(
+            volume_set_args(2.5),
+            vec![
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.5",
+                "@DEFAULT_AUDIO_SINK@",
+                "1.50"
+            ]
+        );
+        assert_eq!(
+            volume_set_args(f64::NAN),
+            vec![
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.5",
+                "@DEFAULT_AUDIO_SINK@",
+                "0.00"
+            ]
+        );
+        assert_eq!(
+            volume_step_args(5),
+            vec![
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.5",
+                "@DEFAULT_AUDIO_SINK@",
+                "5%+"
+            ]
+        );
+        assert_eq!(
+            volume_step_args(-5),
+            vec![
+                "wpctl",
+                "set-volume",
+                "-l",
+                "1.5",
+                "@DEFAULT_AUDIO_SINK@",
+                "5%-"
+            ]
+        );
+        assert_eq!(
+            volume_toggle_mute_args(),
+            vec!["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]
+        );
     }
 }
 #[test]

@@ -4,6 +4,7 @@ use super::{
     buttons::{Buttons, Flags},
     dock, layer_window,
     osd::Osd,
+    volume::VolumeControl,
 };
 use crate::{icons::AppIcons, media, meter::Meter, tray, workspaces::WorkspaceIndicator};
 use astal_shell::{
@@ -97,11 +98,13 @@ impl Bars {
         hardware.connect_pressed(|_, _, _, _| system::execute(vec!["mission-center".into()]));
         metrics.add_controller(hardware);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let volume_control = VolumeControl::new();
         let tray = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let notification_view =
             super::notifications::View::new(app, monitor, output, notify.clone());
         right.append(&network);
         right.append(&metrics);
+        right.append(volume_control.button());
         right.append(&actions);
         right.append(notification_view.bell());
         right.append(&tray);
@@ -151,6 +154,7 @@ impl Bars {
             tray,
             tray_view: tray::View::default(),
             actions,
+            volume_control,
             notification_view,
             volume: Osd::new(app, monitor, "volume"),
             brightness: Osd::new(app, monitor, "brightness"),
@@ -179,6 +183,7 @@ impl Bars {
         ] {
             window.close();
         }
+        self.volume_control.close();
         self.notification_view.close();
     }
 
@@ -349,6 +354,11 @@ impl Bars {
         }
         if last.is_none_or(|old| old.metrics != next.metrics) {
             self.update_metrics(frame.metrics, frame.config);
+            self.panel_dirty = true;
+        }
+        if last.is_none_or(|old| old.volume != next.volume)
+            && self.volume_control.update(frame.volume)
+        {
             self.panel_dirty = true;
         }
         if last.is_none_or(|old| old.weather != next.weather) {

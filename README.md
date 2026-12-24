@@ -98,7 +98,7 @@ An explicit `overviewZoom` is also applied to managed Niri settings, keeping bot
 
 ## Features and configuration
 
-The top bar provides date/time, weather, MPRIS playback controls, network rates, CPU/RAM/disk meters, optional NVIDIA and battery status, configurable quick actions, and a StatusNotifier tray with D-Bus menus. Each player has a row of previous, play/pause and next buttons. Unavailable actions stay visible but disabled. The cover also reveals a play/pause shortcut on hover or keyboard focus. Local files and HTTP/HTTPS covers are supported. Remote images download in the background to `$XDG_CACHE_HOME/astal-shell/artwork`, with image validation, a size limit and retry delay.
+The top bar provides date/time, weather, MPRIS playback controls, network rates, CPU/RAM/disk meters, optional NVIDIA and battery status, an interactive PipeWire/WirePlumber volume control (left-click slider popover with mute toggle and mixer shortcut, scroll ±5%, middle-click mute, right-click `pavucontrol`), configurable quick actions, a notification center bell, and a StatusNotifier tray with D-Bus menus. Each player has a row of previous, play/pause and next buttons. Unavailable actions stay visible but disabled. The cover also reveals a play/pause shortcut on hover or keyboard focus. Local files and HTTP/HTTPS covers are supported. Remote images download in the background to `$XDG_CACHE_HOME/astal-shell/artwork`, with image validation, a size limit and retry delay.
 
 ## Notifications (astal-notifd)
 
