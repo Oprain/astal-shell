@@ -1,5 +1,5 @@
 use super::{Revisions, apply_theme, session_icon_theme};
-use crate::media::Player;
+use crate::{media::Player, notifications::NotifdEvent};
 use astal_shell::{
     config::{Config, ConfigWatcher, WeatherSettings},
     ipc::Message,
@@ -27,6 +27,11 @@ pub(super) enum Event {
     Monitors,
     Icons,
     Tray,
+    Notifications(NotifdEvent),
+    NotificationsToggleCenter(Option<String>),
+    NotificationsCloseCenter,
+    NotificationsToggleDnd,
+    NotificationsClear,
 }
 
 pub(super) fn watch_monitors(monitors: &gio::ListModel, notify: UnboundedSender<Event>) {
@@ -197,6 +202,9 @@ impl LiveConfig {
             system.weather = None;
             revisions.weather = revisions.weather.wrapping_add(1);
             let _ = self.weather.send(next.settings.weather.clone());
+        }
+        if old.settings.notifications != next.settings.notifications {
+            revisions.notifications = revisions.notifications.wrapping_add(1);
         }
         self.current = next;
     }

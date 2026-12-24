@@ -11,6 +11,8 @@ self: { pkgs, lib, config, options, ... }: let
   hasNiriSettings = options ? programs.niri.settings;
   theme = lib.optionalAttrs (inheritedIcon != null) { iconTheme = inheritedIcon; } // cfg.theme;
 in {
+  imports = [ (import ./notifd-home-manager.nix self) ];
+
   options.services.astal-shell = {
     enable = lib.mkEnableOption "the Rust Niri overview shell";
     package = lib.mkOption {
@@ -22,6 +24,12 @@ in {
       type = lib.types.attrsOf lib.types.anything;
       default = {};
       description = "Theme overrides. iconTheme inherits GTK/Stylix unless explicitly set.";
+    };
+    lockCommand = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
+      default = null;
+      example = [ "hyprlock" ];
+      description = "Optional lock screen command. When set, prepends a Lock button (without confirmation) to the default quickSettings list.";
     };
     quickSettings = lib.mkOption {
       type = lib.types.listOf (lib.types.submodule {
@@ -36,11 +44,19 @@ in {
           confirm = lib.mkOption { type = lib.types.bool; default = false; description = "Require confirmation."; };
         };
       });
-      default = [
-        { id = "shutdown"; icon = "system-shutdown-symbolic"; label = "Shutdown"; command = [ "systemctl" "poweroff" ]; confirm = true; }
-        { id = "reboot"; icon = "system-reboot-symbolic"; label = "Reboot"; command = [ "systemctl" "reboot" ]; confirm = true; }
-        { id = "logout"; icon = "system-log-out-symbolic"; label = "Logout"; command = [ "niri" "msg" "action" "quit" "-s" ]; confirm = true; }
-      ];
+      default =
+        lib.optional (cfg.lockCommand != null) {
+          id = "lock";
+          icon = "system-lock-screen-symbolic";
+          label = "Lock";
+          command = cfg.lockCommand;
+          confirm = false;
+        }
+        ++ [
+          { id = "shutdown"; icon = "system-shutdown-symbolic"; label = "Shutdown"; command = [ "systemctl" "poweroff" ]; confirm = true; }
+          { id = "reboot"; icon = "system-reboot-symbolic"; label = "Reboot"; command = [ "systemctl" "reboot" ]; confirm = true; }
+          { id = "logout"; icon = "system-log-out-symbolic"; label = "Logout"; command = [ "niri" "msg" "action" "quit" "-s" ]; confirm = true; }
+        ];
       description = "Quick settings. An empty list disables all buttons.";
     };
     niri = {
@@ -75,6 +91,17 @@ in {
       latitude = lib.mkOption { type = lib.types.nullOr lib.types.float; default = null; description = "Latitude, or IP geolocation when unset."; };
       longitude = lib.mkOption { type = lib.types.nullOr lib.types.float; default = null; description = "Longitude, or IP geolocation when unset."; };
     };
+    notifications = {
+      enable = lib.mkOption { type = lib.types.bool; default = true; description = "Render notification toasts and the bell indicator."; };
+      maxPopups = lib.mkOption { type = lib.types.ints.between 1 10; default = 4; description = "Maximum concurrent popup toasts."; };
+      popupWidth = lib.mkOption { type = lib.types.ints.between 220 640; default = 340; description = "Popup toast width in logical pixels."; };
+      position = lib.mkOption {
+        type = lib.types.enum [ "top-right" "top-left" "bottom-right" "bottom-left" ];
+        default = "top-right";
+        description = "Toast and center anchor corner.";
+      };
+      showInOverview = lib.mkOption { type = lib.types.bool; default = true; description = "Keep toasts visible while the overview is open."; };
+    };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -92,7 +119,9 @@ in {
           overviewZoom = cfg.niri.overviewZoom;
           clearance = cfg.niri.clearance;
           revealDelayMs = cfg.niri.revealDelayMs;
+          lockCommand = cfg.lockCommand;
           weather = cfg.weather;
+          notifications = cfg.notifications;
         };
         "astal-shell/niri.kdl".text = ''
           layer-rule {

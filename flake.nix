@@ -11,10 +11,12 @@
       src = pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
-          ./Cargo.toml ./Cargo.lock ./src ./LICENSE
+          ./Cargo.toml ./Cargo.lock ./src ./notifd ./LICENSE
         ];
       };
       cargoLock.lockFile = ./Cargo.lock;
+      cargoBuildFlags = [ "-p" "astal-shell" ];
+      cargoTestFlags = [ "-p" "astal-shell" ];
       nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
       buildInputs = with pkgs; [ gtk4 gtk4-layer-shell ];
       # Preserve the session's XDG_DATA_DIRS (including Home Manager's icon
@@ -32,15 +34,41 @@
         mainProgram = "astal-shell";
       };
     };
+    makeNotifdPackage = pkgs: pkgs.rustPlatform.buildRustPackage {
+      pname = "astal-notifd";
+      version = "0.2.0";
+      src = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions [
+          ./Cargo.toml ./Cargo.lock ./src ./notifd ./LICENSE
+        ];
+      };
+      cargoLock.lockFile = ./Cargo.lock;
+      cargoBuildFlags = [ "-p" "astal-notifd" ];
+      cargoTestFlags = [ "-p" "astal-notifd" ];
+      nativeBuildInputs = with pkgs; [ pkg-config ];
+      buildInputs = with pkgs; [ glib dbus ];
+      meta = with pkgs.lib; {
+        description = "Lightweight headless freedesktop notification daemon for Astal Shell";
+        license = licenses.gpl3Only;
+        platforms = platforms.linux;
+        mainProgram = "astal-notifd";
+      };
+    };
   in {
     packages = eachSystem (pkgs: {
       default = makePackage pkgs;
       astal-shell = makePackage pkgs;
+      astal-notifd = makeNotifdPackage pkgs;
     });
     apps = eachSystem (pkgs: {
       default = {
         type = "app";
         program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/astal-shell";
+      };
+      astal-notifd = {
+        type = "app";
+        program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.astal-notifd}/bin/astal-notifd";
       };
     });
     devShells = eachSystem (pkgs: {
@@ -57,8 +85,13 @@
     });
     checks = eachSystem (pkgs: {
       build = makePackage pkgs;
+      notifd = makeNotifdPackage pkgs;
     });
-    overlays.default = final: prev: { astal-shell = makePackage final; };
+    overlays.default = final: prev: {
+      astal-shell = makePackage final;
+      astal-notifd = makeNotifdPackage final;
+    };
     homeManagerModules.default = import ./home-manager.nix self;
+    homeManagerModules.notifd = import ./notifd-home-manager.nix self;
   };
 }

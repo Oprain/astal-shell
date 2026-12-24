@@ -1,0 +1,13 @@
+[package]
+name = "astal-notifd"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Lightweight headless freedesktop notification daemon for Astal Shell"
+license = "GPL-3.0-only"
+
+[dependencies]
+gio = "0.21"
+glib = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

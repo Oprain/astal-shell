@@ -1,3 +1,4 @@
+use super::updates::Event;
 use super::{
     Bars, Frame, actions,
     buttons::{Buttons, Flags},
@@ -12,6 +13,7 @@ use astal_shell::{
     system::{self, Metrics},
     weather::WeatherDisplay,
 };
+use futures_channel::mpsc::UnboundedSender;
 use gtk::{gdk, gio, prelude::*};
 use gtk4_layer_shell::Edge;
 use serde_json::{Value, json};
@@ -26,6 +28,7 @@ pub(super) fn reconcile(
     monitors: &gio::ListModel,
     model: &Rc<RefCell<State>>,
     bars: &mut BTreeMap<String, Bars>,
+    notify: &UnboundedSender<Event>,
 ) -> bool {
     let mut connected = BTreeSet::new();
     let mut added = false;
@@ -45,7 +48,7 @@ pub(super) fn reconcile(
         }
         bars.entry(name.clone()).or_insert_with(|| {
             added = true;
-            Bars::new(app, &monitor, &name, model.clone())
+            Bars::new(app, &monitor, &name, model.clone(), notify.clone())
         });
         connected.insert(name);
     }
@@ -65,6 +68,7 @@ impl Bars {
         monitor: &gdk::Monitor,
         output: &str,
         model: Rc<RefCell<State>>,
+        notify: UnboundedSender<Event>,
     ) -> Self {
         let top = layer_window(app, monitor, "top", &[Edge::Top, Edge::Left, Edge::Right]);
         let top_content = gtk::CenterBox::new();
@@ -94,9 +98,12 @@ impl Bars {
         metrics.add_controller(hardware);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let tray = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let notification_view =
+            super::notifications::View::new(app, monitor, output, notify.clone());
         right.append(&network);
         right.append(&metrics);
         right.append(&actions);
+        right.append(notification_view.bell());
         right.append(&tray);
         top_content.set_end_widget(Some(&right));
         top.set_child(Some(&top_content));
@@ -144,6 +151,7 @@ impl Bars {
             tray,
             tray_view: tray::View::default(),
             actions,
+            notification_view,
             volume: Osd::new(app, monitor, "volume"),
             brightness: Osd::new(app, monitor, "brightness"),
             debug_layout: Value::Null,
@@ -171,6 +179,7 @@ impl Bars {
         ] {
             window.close();
         }
+        self.notification_view.close();
     }
 
     fn update_model(&mut self, output: &str, state: &State, icons: &AppIcons) {
@@ -289,6 +298,9 @@ impl Bars {
     ) {
         let (size, ready) = self.output_size(name, frame);
         self.update_osds(name, frame, size, ready);
+        if self.notification_view.render(name, &self.monitor, frame) {
+            self.panel_dirty = true;
+        }
         let was_shown = self.shown;
         self.shown = frame.shown && ready;
         if !self.shown && !frame.debug {

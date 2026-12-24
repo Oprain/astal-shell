@@ -77,7 +77,9 @@ pub struct Settings {
     pub overview_zoom: Option<f64>,
     pub clearance: i32,
     pub reveal_delay_ms: u64,
+    pub lock_command: Option<Command>,
     pub weather: WeatherSettings,
+    pub notifications: NotificationsSettings,
 }
 
 impl Default for Settings {
@@ -87,7 +89,41 @@ impl Default for Settings {
             overview_zoom: None,
             clearance: 3,
             reveal_delay_ms: 300,
+            lock_command: None,
             weather: WeatherSettings::default(),
+            notifications: NotificationsSettings::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationPosition {
+    #[default]
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NotificationsSettings {
+    pub enable: bool,
+    pub max_popups: usize,
+    pub popup_width: i32,
+    pub position: NotificationPosition,
+    pub show_in_overview: bool,
+}
+
+impl Default for NotificationsSettings {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            max_popups: 4,
+            popup_width: 340,
+            position: NotificationPosition::TopRight,
+            show_in_overview: true,
         }
     }
 }
@@ -201,6 +237,13 @@ impl Config {
         if !(0..=64).contains(&settings.clearance) || settings.reveal_delay_ms > 10_000 {
             return Err("clearance must be 0..64 and revealDelayMs must be 0..10000".into());
         }
+        if !(1..=10).contains(&settings.notifications.max_popups)
+            || !(220..=640).contains(&settings.notifications.popup_width)
+        {
+            return Err(
+                "notifications.maxPopups must be 1..10 and popupWidth must be 220..640".into(),
+            );
+        }
         if let Some(z) = settings.overview_zoom
             && (!z.is_finite() || z <= 0. || z > 1.)
         {
@@ -229,9 +272,27 @@ impl Config {
                 return Err(format!("theme opacity.{key} must be a number in [0, 1]"));
             }
         }
+        if let Some(lock_command) = &settings.lock_command {
+            lock_command.argv()?;
+        }
         let quick_settings: Vec<QuickSetting> =
-            read_optional(&directory.join("quickSettings.json"))?
-                .unwrap_or_else(default_quick_settings);
+            match read_optional(&directory.join("quickSettings.json"))? {
+                Some(entries) => entries,
+                None => {
+                    let mut entries = Vec::new();
+                    if let Some(command) = settings.lock_command.clone() {
+                        entries.push(QuickSetting {
+                            id: "lock".into(),
+                            icon: "system-lock-screen-symbolic".into(),
+                            label: "Lock".into(),
+                            command,
+                            confirm: false,
+                        });
+                    }
+                    entries.extend(default_quick_settings());
+                    entries
+                }
+            };
         let mut ids = BTreeSet::new();
         for entry in &quick_settings {
             entry.command.argv()?;
@@ -311,6 +372,23 @@ impl Config {
              .confirm-title {{ font-size: {large}; font-weight: {bold}; }}
              .confirm button {{ margin-top: {large_space}; padding: {medium_space} {large_space}; font-weight: {bold}; }}
              .danger {{ background: {error}; color: {fg}; }}
+             .notification-stack {{ background: transparent; }}
+             .notification-card {{ background: {bg}; border: 1px solid {border}; border-left: 4px solid {accent}; border-radius: {medium_radius}; padding: {medium_space}; }}
+             .notification-card.urgency-low {{ border-left-color: {border}; }}
+             .notification-card.urgency-normal {{ border-left-color: {accent}; }}
+             .notification-card.urgency-critical {{ border-left-color: {error}; }}
+             .notification-app {{ font-size: {small}; color: {secondary_fg}; font-weight: {bold}; }}
+             .notification-summary {{ font-weight: {bold}; }}
+             .notification-body {{ font-size: {small}; color: {secondary_fg}; }}
+             .notification-time {{ font-size: {small}; color: {secondary_fg}; }}
+             .notification-actions button {{ margin-top: {small_space}; padding: 2px {medium_space}; }}
+             .notification-close {{ color: {secondary_fg}; }}
+             .notification-bell {{ color: {fg}; }}
+             .notification-badge {{ background: {error}; color: {fg}; border-radius: {large_radius}; font-size: {small}; min-width: 14px; min-height: 14px; padding: 0 4px; }}
+             .notification-bell.dnd {{ color: {secondary_fg}; }}
+             .notification-center {{ background: {bg}; border: 1px solid {border}; border-radius: {large_radius}; padding: {large_space}; }}
+             .notification-center-header {{ font-weight: {bold}; }}
+             .notification-empty {{ color: {secondary_fg}; font-size: {small}; }}
              progressbar trough {{ min-width: 6px; min-height: 4px; }}
              progressbar progress {{ background: {success}; }}",
             fg = value(&["text", "primary"], "@theme_fg_color"),
@@ -544,6 +622,115 @@ mod tests {
             assert!(css.contains(expected), "{expected}");
         }
         fs::write(p.join("theme.json"), "{\"opacity\":{\"low\":2}}").unwrap();
+        assert!(Config::from_directory(&p, Some(&p.join("absent.kdl"))).is_err());
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn notification_settings_default_and_custom_deserialization() {
+        let p = fixture("notifications");
+        let config = Config::from_directory(&p, Some(&p.join("absent.kdl"))).unwrap();
+        let notifications = &config.settings.notifications;
+        assert!(notifications.enable);
+        assert_eq!(notifications.max_popups, 4);
+        assert_eq!(notifications.popup_width, 340);
+        assert_eq!(notifications.position, NotificationPosition::TopRight);
+        assert!(notifications.show_in_overview);
+
+        fs::write(
+            p.join("config.json"),
+            json!({
+                "notifications": {
+                    "enable": false,
+                    "maxPopups": 6,
+                    "popupWidth": 480,
+                    "position": "bottom-left",
+                    "showInOverview": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = Config::from_directory(&p, Some(&p.join("absent.kdl"))).unwrap();
+        let notifications = &config.settings.notifications;
+        assert!(!notifications.enable);
+        assert_eq!(notifications.max_popups, 6);
+        assert_eq!(notifications.popup_width, 480);
+        assert_eq!(notifications.position, NotificationPosition::BottomLeft);
+        assert!(!notifications.show_in_overview);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn notification_settings_reject_out_of_range_values() {
+        for value in [
+            json!({"notifications": {"maxPopups": 0}}),
+            json!({"notifications": {"maxPopups": 11}}),
+            json!({"notifications": {"popupWidth": 219}}),
+            json!({"notifications": {"popupWidth": 641}}),
+        ] {
+            let p = fixture("notifications-invalid");
+            fs::write(p.join("config.json"), value.to_string()).unwrap();
+            assert!(Config::from_directory(&p, Some(&p.join("absent.kdl"))).is_err());
+            fs::remove_dir_all(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn generated_css_contains_notification_classes() {
+        let p = fixture("notifications-css");
+        let config = Config::from_directory(&p, Some(&p.join("absent.kdl"))).unwrap();
+        let css = config.css();
+        for class in [
+            ".notification-stack",
+            ".notification-card",
+            ".urgency-low",
+            ".urgency-normal",
+            ".urgency-critical",
+            ".notification-app",
+            ".notification-summary",
+            ".notification-body",
+            ".notification-time",
+            ".notification-actions",
+            ".notification-close",
+            ".notification-bell",
+            ".notification-badge",
+            ".notification-center",
+            ".notification-center-header",
+            ".notification-empty",
+        ] {
+            assert!(css.contains(class), "{class}");
+        }
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn lock_command_prepends_lock_button_unless_quick_settings_overridden() {
+        let p = fixture("lock-command");
+        fs::write(
+            p.join("config.json"),
+            json!({ "lockCommand": ["hyprlock"] }).to_string(),
+        )
+        .unwrap();
+        let config = Config::from_directory(&p, Some(&p.join("absent.kdl"))).unwrap();
+        assert_eq!(config.quick_settings.len(), 4);
+        assert_eq!(config.quick_settings[0].id, "lock");
+        assert_eq!(config.quick_settings[0].icon, "system-lock-screen-symbolic");
+        assert!(!config.quick_settings[0].confirm);
+        assert_eq!(
+            config.quick_settings[0].command.argv().unwrap(),
+            vec!["hyprlock"]
+        );
+
+        fs::write(p.join("quickSettings.json"), "[]").unwrap();
+        let overridden = Config::from_directory(&p, Some(&p.join("absent.kdl"))).unwrap();
+        assert!(overridden.quick_settings.is_empty());
+
+        fs::write(
+            p.join("config.json"),
+            json!({ "lockCommand": [] }).to_string(),
+        )
+        .unwrap();
         assert!(Config::from_directory(&p, Some(&p.join("absent.kdl"))).is_err());
         fs::remove_dir_all(p).unwrap();
     }

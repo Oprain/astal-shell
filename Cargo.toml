@@ -7,7 +7,12 @@ description = "A native Rust overview shell for Niri"
 license = "GPL-3.0-only"
 autoexamples = false
 
+[workspace]
+members = [".", "notifd"]
+default-members = [".", "notifd"]
+
 [dependencies]
+astal-notifd = { path = "notifd" }
 futures-channel = "0.3"
 futures-util = "0.3"
 gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }

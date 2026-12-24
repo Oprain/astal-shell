@@ -3,9 +3,20 @@
 version = 4
 
 [[package]]
+name = "astal-notifd"
+version = "0.2.0"
+dependencies = [
+ "gio",
+ "glib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "astal-shell"
 version = "0.2.0"
 dependencies = [
+ "astal-notifd",
  "futures-channel",
  "futures-util",
  "gtk4",

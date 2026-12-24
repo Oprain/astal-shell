@@ -2,6 +2,7 @@ mod artwork;
 mod icons;
 mod media;
 mod meter;
+mod notifications;
 mod tray;
 mod ui;
 mod workspaces;
@@ -34,7 +35,8 @@ fn main() -> ExitCode {
                             "overviewZoom": config.overview_zoom,
                             "iconTheme": config.icon_theme().unwrap_or("(inherited from GTK)"),
                             "quickSettings": config.quick_settings.len(),
-                            "revealDelayMs": config.settings.reveal_delay_ms
+                            "revealDelayMs": config.settings.reveal_delay_ms,
+                            "notificationsEnabled": config.settings.notifications.enable
                         })
                     );
                     ExitCode::SUCCESS

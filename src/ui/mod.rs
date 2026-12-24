@@ -4,6 +4,7 @@ mod buttons;
 mod diagnostics;
 mod dock;
 mod layout;
+mod notifications;
 mod osd;
 mod updates;
 
@@ -11,9 +12,11 @@ use crate::{
     icons::AppIcons,
     media,
     meter::Meter,
+    notifications::{NotifdClient, NotifdEvent},
     tray::{self, Tray},
     workspaces::WorkspaceIndicator,
 };
+use astal_notifd::protocol::NotifdSnapshot;
 use astal_shell::{
     config::Config,
     geometry::Placement,
@@ -60,6 +63,7 @@ struct Bars {
     tray: gtk::Box,
     tray_view: tray::View,
     actions: gtk::Box,
+    notification_view: notifications::View,
     volume: Osd,
     brightness: Osd,
     debug_layout: serde_json::Value,
@@ -78,6 +82,7 @@ struct Revisions {
     layout: u64,
     icons: u64,
     media: u64,
+    notifications: u64,
     tray: u64,
     metrics: u64,
     weather: u64,
@@ -101,6 +106,11 @@ struct Frame<'a> {
     shown: bool,
     revisions: Revisions,
     icons: &'a AppIcons,
+    notifd_client: Option<Rc<NotifdClient>>,
+    notifd_connected: bool,
+    notifd_snapshot: &'a NotifdSnapshot,
+    notif_center_output: Option<&'a str>,
+    notif_popup_output: Option<&'a str>,
 }
 
 fn layer_window(
@@ -198,8 +208,9 @@ pub fn start(app: &gtk::Application) -> bool {
     };
     let mut icons = AppIcons::new();
     let icon_monitor = gio::AppInfoMonitor::get();
+    let icon_notify = notify.clone();
     icon_monitor.connect_changed(move |_| {
-        let _ = notify.unbounded_send(Event::Icons);
+        let _ = icon_notify.unbounded_send(Event::Icons);
     });
     let mut bars = BTreeMap::new();
     let mut last_tray = Instant::now();
@@ -209,11 +220,23 @@ pub fn start(app: &gtk::Application) -> bool {
     let mut overview_since = None;
     let mut clock_second = None;
     let mut clock = String::new();
+    let (notifd_tx, notifd_rx) = unbounded();
+    let notifd_client = match NotifdClient::start(notifd_tx) {
+        Ok(client) => Some(Rc::new(client)),
+        Err(error) => {
+            eprintln!("Notifications unavailable: {error}");
+            None
+        }
+    };
+    let mut notifd_connected = false;
+    let mut notifd_snapshot = NotifdSnapshot::default();
+    let mut notif_center_output: Option<String> = None;
     let events = select_all([
         local.boxed_local(),
         ipc.map(Event::Ipc).boxed_local(),
         system.map(Event::System).boxed_local(),
         media.map(Event::Players).boxed_local(),
+        notifd_rx.map(Event::Notifications).boxed_local(),
     ]);
     updates::run(events, move |batch| {
         let _keep_alive = (&hold, &icon_monitor);
@@ -223,18 +246,73 @@ pub fn start(app: &gtk::Application) -> bool {
         let mut next_players = None;
         for event in batch {
             match event {
-                Event::Ipc(message) => updates::apply_ipc(
-                    message,
-                    &mut model.borrow_mut(),
-                    &mut overview_since,
-                    &refresh_outputs,
-                ),
+                Event::Ipc(message) => {
+                    let was_open = model.borrow().overview_open;
+                    updates::apply_ipc(
+                        message,
+                        &mut model.borrow_mut(),
+                        &mut overview_since,
+                        &refresh_outputs,
+                    );
+                    if was_open && !model.borrow().overview_open {
+                        notif_center_output = None;
+                    }
+                }
                 Event::System(update) => data.apply(update, &mut revisions, &mut events),
                 Event::Config(result) => live.apply(*result, &mut revisions, &mut data),
                 Event::Icons => icon_dirty = true,
                 Event::Monitors => monitors_changed = true,
                 Event::Players(next) => next_players = Some(next),
                 Event::Tray => revisions.tray = revisions.tray.wrapping_add(1),
+                Event::Notifications(NotifdEvent::Snapshot {
+                    connected,
+                    snapshot,
+                }) => {
+                    notifd_connected = connected;
+                    notifd_snapshot = snapshot;
+                    revisions.notifications = revisions.notifications.wrapping_add(1);
+                    if !connected {
+                        notif_center_output = None;
+                    }
+                }
+                Event::Notifications(NotifdEvent::ToggleCenter) => {
+                    if live.current.settings.notifications.enable && notifd_connected {
+                        let focused = model
+                            .borrow()
+                            .workspaces
+                            .values()
+                            .find(|workspace| workspace.is_focused)
+                            .and_then(|workspace| workspace.output.clone());
+                        let target = focused.or_else(|| bars.keys().next().cloned());
+                        notif_center_output = if notif_center_output == target {
+                            None
+                        } else {
+                            target
+                        };
+                    }
+                }
+                Event::NotificationsToggleCenter(output) => {
+                    if live.current.settings.notifications.enable && notifd_connected {
+                        notif_center_output = if notif_center_output == output {
+                            None
+                        } else {
+                            output
+                        };
+                    }
+                }
+                Event::NotificationsCloseCenter => {
+                    notif_center_output = None;
+                }
+                Event::NotificationsToggleDnd => {
+                    if let Some(client) = &notifd_client {
+                        client.toggle_dnd();
+                    }
+                }
+                Event::NotificationsClear => {
+                    if let Some(client) = &notifd_client {
+                        client.dismiss_all();
+                    }
+                }
             }
         }
         let config = &live.current;
@@ -242,7 +320,7 @@ pub fn start(app: &gtk::Application) -> bool {
             icons.refresh();
             revisions.icons = revisions.icons.wrapping_add(1);
         }
-        if monitors_changed && bars::reconcile(&app, &monitors, &model, &mut bars) {
+        if monitors_changed && bars::reconcile(&app, &monitors, &model, &mut bars, &notify) {
             let _ = refresh_outputs.send(());
         }
         if let Some(next) = next_players {
@@ -264,15 +342,15 @@ pub fn start(app: &gtk::Application) -> bool {
         }
         let state = model.borrow();
         revisions.model = state.revision;
-        let focused_output = if events.volume.is_some() || events.brightness.is_some() {
-            state
-                .workspaces
-                .values()
-                .find(|workspace| workspace.is_focused)
-                .and_then(|workspace| workspace.output.as_deref())
-        } else {
-            None
-        };
+        let focused_output: Option<String> = state
+            .workspaces
+            .values()
+            .find(|workspace| workspace.is_focused)
+            .and_then(|workspace| workspace.output.as_deref())
+            .map(str::to_owned);
+        let popup_output = focused_output
+            .clone()
+            .or_else(|| bars.keys().next().cloned());
         let open = state.connected && state.overview_open;
         if sampling != open {
             sampling = open;
@@ -312,12 +390,17 @@ pub fn start(app: &gtk::Application) -> bool {
             brightness_event: events.brightness,
             metrics: &data.metrics,
             clock: &clock,
-            focused_output,
+            focused_output: focused_output.as_deref(),
             refresh: &refresh_outputs,
             debug,
             shown,
             revisions,
             icons: &icons,
+            notifd_client: notifd_client.clone(),
+            notifd_connected,
+            notifd_snapshot: &notifd_snapshot,
+            notif_center_output: notif_center_output.as_deref(),
+            notif_popup_output: popup_output.as_deref(),
         };
         let mut scale = 1;
         for (name, bar) in &mut bars {

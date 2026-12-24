@@ -100,7 +100,48 @@ An explicit `overviewZoom` is also applied to managed Niri settings, keeping bot
 
 The top bar provides date/time, weather, MPRIS playback controls, network rates, CPU/RAM/disk meters, optional NVIDIA and battery status, configurable quick actions, and a StatusNotifier tray with D-Bus menus. Each player has a row of previous, play/pause and next buttons. Unavailable actions stay visible but disabled. The cover also reveals a play/pause shortcut on hover or keyboard focus. Local files and HTTP/HTTPS covers are supported. Remote images download in the background to `$XDG_CACHE_HOME/astal-shell/artwork`, with image validation, a size limit and retry delay.
 
-Left-clicking a tray icon activates the application when it sets `ItemIsMenu` to false and opens the menu when it sets it to true. If the flag is missing, the shell prefers an exported menu and otherwise activates the application. Right-click requests the menu. Middle-click sends the secondary action.
+## Notifications (astal-notifd)
+
+`astal-notifd` is a standalone, headless Rust daemon implementing the freedesktop `org.freedesktop.Notifications` D-Bus interface (spec 1.2) plus a shell-facing `dev.astal.Notifd` interface. It holds notification history, handles `image-data`/`image_path` hints, action invocation, and DND (Do Not Disturb) state without GTK or a display. The shell subscribes over the session bus and renders toast popups, a top-bar bell with a count badge, and an interactive notification center that can be opened from the bell or toggled via D-Bus.
+
+```nix
+services.astal-notifd = {
+  enable = true;
+  defaultTimeoutMs = 5000;
+  maxHistory = 100;
+  replace = false;
+};
+
+services.astal-shell.notifications = {
+  enable = true;
+  maxPopups = 4;
+  popupWidth = 340;
+  position = "top-right"; # top-left | bottom-right | bottom-left
+  showInOverview = true;
+};
+```
+
+The `dev.astal.Notifd` bus interface exposes `GetSnapshot`, `Dismiss`, `DismissAll`, `ExpirePopup`, `InvokeAction`, `SetDnd`, `ToggleDnd`, `ToggleCenter`, read-only `Dnd`/`Count` properties, and `Changed`/`CenterToggleRequested` signals. `astal-notifd ctl` drives the same interface:
+
+```bash
+astal-notifd ctl status
+astal-notifd ctl list
+astal-notifd ctl dnd on|off|toggle
+astal-notifd ctl dismiss <id>
+astal-notifd ctl clear
+astal-notifd ctl toggle-center
+astal-notifd ctl invoke <id> <action-key>
+```
+
+Bind the center to a Niri key:
+
+```kdl
+binds {
+    Mod+N spawn "astal-notifd" "ctl" "toggle-center";
+}
+```
+
+Left-clicking a tray icon activates the application when it sets `ItemIsMenu` to false and opens the menu when it sets it to true. If the flag is missing, the shell prefers an exported menu and otherwise activates the application. Right-click requests the menu. Middle-click sends the secondary action. Tray icons verify themed icon names before using them and automatically fall back to flat `IconThemePath` files and HiDPI `IconPixmap` data (fixing Qt/Nextcloud items that export unthemed icon names alongside pixmaps).
 
 Battery tooltips include charging/discharging time estimates, health, energy, power, voltage, temperature and device details when available. Multiple batteries use energy-weighted aggregation, with charge-based sysfs data supported. Nighttime weather shows the approximate lunar phase and retains the weather description. The bottom dock supports focus/center, double-click maximize, right-click or long-press close, and wheel focus cycling on that output. Volume and brightness OSDs appear on the focused output, with a resettable timeout and clamped progress; amplified volume retains its percentage label.
 
@@ -113,6 +154,10 @@ Configuration is read from `$XDG_CONFIG_HOME/astal-shell`, falling back to `~/.c
 - `config.json`: Niri layout and weather settings.
 
 ```nix
+# Keep the default Shutdown/Reboot/Logout actions and prepend a custom Lock button:
+services.astal-shell.lockCommand = [ "hyprlock" ];
+
+# Or replace quickSettings completely:
 services.astal-shell.quickSettings = [
   {
     id = "lock";
