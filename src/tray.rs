@@ -568,51 +568,126 @@ fn item_call(bus: &gio::DBusConnection, address: &str, method: &str, params: &gl
     );
 }
 
-fn item_image(item: &TrayItem) -> gtk::Image {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IconSource {
+    File(std::path::PathBuf),
+    Themed(String),
+    Pixmap(i32, i32, Vec<u8>),
+    Fallback,
+}
+
+fn resolve_icon_file(name: &str, theme_path: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.starts_with("file://") {
+        let (path, _) = glib::filename_from_uri(name).ok()?;
+        return path.is_file().then_some(path);
+    }
+    let direct = std::path::Path::new(name);
+    if direct.is_absolute() {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    if !theme_path.is_empty() && !name.contains('/') && !name.contains("..") {
+        let base = std::path::Path::new(theme_path);
+        for candidate in [
+            base.join(name),
+            base.join(format!("{name}.svg")),
+            base.join(format!("{name}.png")),
+            base.join(format!("{name}.xpm")),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn select_pixmap(pixmaps: Vec<(i32, i32, Vec<u8>)>, target_px: i32) -> Option<(i32, i32, Vec<u8>)> {
+    let valid: Vec<_> = pixmaps
+        .into_iter()
+        .filter(|(w, h, bytes)| {
+            *w > 0
+                && *h > 0
+                && *w <= 1024
+                && *h <= 1024
+                && bytes.len() == (*w as usize) * (*h as usize) * 4
+        })
+        .collect();
+    if let Some(best) = valid
+        .iter()
+        .enumerate()
+        .filter(|(_, (w, _, _))| *w >= target_px)
+        .min_by_key(|(_, (w, _, _))| *w)
+        .map(|(idx, _)| idx)
+    {
+        return Some(valid.into_iter().nth(best).unwrap());
+    }
+    valid.into_iter().max_by_key(|(w, _, _)| *w)
+}
+
+fn resolve_icon_source(
+    item: &TrayItem,
+    mut theme_has_icon: impl FnMut(&str, &str) -> bool,
+) -> IconSource {
     let attention = item.string("Status") == "NeedsAttention";
-    let name = item.string(if attention {
-        "AttentionIconName"
+    let candidates: &[(&str, &str)] = if attention {
+        &[
+            ("AttentionIconName", "AttentionIconPixmap"),
+            ("IconName", "IconPixmap"),
+        ]
     } else {
-        "IconName"
+        &[("IconName", "IconPixmap")]
+    };
+    let extra = item.string("IconThemePath");
+    for &(name_key, pixmap_key) in candidates {
+        let name = item.string(name_key);
+        if !name.is_empty() {
+            if let Some(path) = resolve_icon_file(name, extra) {
+                return IconSource::File(path);
+            }
+            if !name.starts_with("file://")
+                && !std::path::Path::new(name).is_absolute()
+                && theme_has_icon(name, extra)
+            {
+                return IconSource::Themed(name.to_owned());
+            }
+        }
+        if let Some(pixmaps) = item
+            .props
+            .get(pixmap_key)
+            .and_then(|v| v.get::<Vec<(i32, i32, Vec<u8>)>>())
+            && let Some((w, h, bytes)) = select_pixmap(pixmaps, 48)
+        {
+            return IconSource::Pixmap(w, h, bytes);
+        }
+    }
+    IconSource::Fallback
+}
+
+fn item_image(item: &TrayItem) -> gtk::Image {
+    let source = resolve_icon_source(item, |name, extra| {
+        let Some(display) = gtk::gdk::Display::default() else {
+            return false;
+        };
+        let theme = gtk::IconTheme::for_display(&display);
+        if !extra.is_empty()
+            && std::path::Path::new(extra).is_dir()
+            && !theme
+                .search_path()
+                .iter()
+                .any(|path| path == std::path::Path::new(extra))
+        {
+            theme.add_search_path(extra);
+        }
+        theme.has_icon(name)
     });
     let image = gtk::Image::new();
-    if !name.is_empty() {
-        if std::path::Path::new(name).is_absolute() {
-            image.set_from_file(Some(name));
-        } else {
-            let display = gtk::gdk::Display::default().unwrap();
-            let theme = gtk::IconTheme::for_display(&display);
-            let extra = item.string("IconThemePath");
-            if !extra.is_empty()
-                && !theme
-                    .search_path()
-                    .iter()
-                    .any(|path| path == std::path::Path::new(extra))
-            {
-                theme.add_search_path(extra);
-            }
-            image.set_icon_name(Some(name));
-        }
-    } else if let Some(pixmaps) = item
-        .props
-        .get(if attention {
-            "AttentionIconPixmap"
-        } else {
-            "IconPixmap"
-        })
-        .and_then(|v| v.get::<Vec<(i32, i32, Vec<u8>)>>())
-    {
-        if let Some((w, h, bytes)) = pixmaps
-            .into_iter()
-            .filter(|(w, h, bytes)| {
-                *w > 0
-                    && *h > 0
-                    && *w <= 1024
-                    && *h <= 1024
-                    && bytes.len() == (*w as usize * *h as usize * 4)
-            })
-            .min_by_key(|(w, _, _)| (*w - 24).abs())
-        {
+    match source {
+        IconSource::File(path) => image.set_from_file(Some(&path)),
+        IconSource::Themed(name) => image.set_icon_name(Some(&name)),
+        IconSource::Pixmap(w, h, bytes) => {
             let rgba: Vec<u8> = bytes
                 .as_chunks::<4>()
                 .0
@@ -628,8 +703,7 @@ fn item_image(item: &TrayItem) -> gtk::Image {
             );
             image.set_paintable(Some(&texture));
         }
-    } else {
-        image.set_icon_name(Some("application-x-executable"));
+        IconSource::Fallback => image.set_icon_name(Some("application-x-executable")),
     }
     image.set_pixel_size(24);
     image
@@ -902,5 +976,82 @@ mod tests {
         assert_eq!(item.primary_click(), Click::MenuOnly);
         item.props.remove("Menu");
         assert_eq!(item.primary_click(), Click::MenuOnly);
+    }
+
+    fn pixmap(side: i32, fill: u8) -> (i32, i32, Vec<u8>) {
+        (side, side, vec![fill; (side * side * 4) as usize])
+    }
+
+    #[test]
+    fn unthemed_icon_name_falls_back_to_hidpi_icon_pixmap() {
+        let mut item = TrayItem {
+            address: "org.nextcloud.Nextcloud/StatusNotifierItem".into(),
+            props: HashMap::new(),
+        };
+        item.props
+            .insert("IconName".into(), "Nextcloud_ok".to_variant());
+        item.props.insert(
+            "IconPixmap".into(),
+            vec![pixmap(16, 1), pixmap(22, 2), pixmap(48, 3), pixmap(64, 4)].to_variant(),
+        );
+        assert_eq!(
+            resolve_icon_source(&item, |_, _| false),
+            IconSource::Pixmap(48, 48, vec![3; 48 * 48 * 4])
+        );
+        assert_eq!(
+            resolve_icon_source(&item, |name, _| name == "Nextcloud_ok"),
+            IconSource::Themed("Nextcloud_ok".into())
+        );
+    }
+
+    #[test]
+    fn resolves_flat_icon_theme_path_files_and_falls_back_from_missing_paths() {
+        let dir = std::env::temp_dir().join(format!("astal-tray-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("nextcloud-state-ok.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        let mut item = TrayItem {
+            address: "org.nextcloud.Nextcloud/StatusNotifierItem".into(),
+            props: HashMap::new(),
+        };
+        item.props
+            .insert("IconName".into(), "nextcloud-state-ok".to_variant());
+        item.props.insert(
+            "IconThemePath".into(),
+            dir.to_string_lossy().as_ref().to_variant(),
+        );
+        assert_eq!(
+            resolve_icon_source(&item, |_, _| false),
+            IconSource::File(file.clone())
+        );
+
+        item.props
+            .insert("IconName".into(), "/nonexistent/nextcloud.png".to_variant());
+        item.props
+            .insert("IconPixmap".into(), vec![pixmap(24, 9)].to_variant());
+        assert_eq!(
+            resolve_icon_source(&item, |_, _| true),
+            IconSource::Pixmap(24, 24, vec![9; 24 * 24 * 4])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn needs_attention_falls_back_to_regular_icon_when_attention_icon_missing() {
+        let mut item = TrayItem {
+            address: "org.example.App/StatusNotifierItem".into(),
+            props: HashMap::new(),
+        };
+        item.props
+            .insert("Status".into(), "NeedsAttention".to_variant());
+        item.props
+            .insert("AttentionIconName".into(), "missing-attention".to_variant());
+        item.props
+            .insert("IconName".into(), "regular-icon".to_variant());
+        assert_eq!(
+            resolve_icon_source(&item, |name, _| name == "regular-icon"),
+            IconSource::Themed("regular-icon".into())
+        );
     }
 }
